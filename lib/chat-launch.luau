@@ -1,13 +1,13 @@
 --!strict
 -- Host-side launches must not inherit the daemon's unrelated terminal/window.
-local updates = require("./updates")
+local tern_executable = require("./tern-executable")
 local resume = require("./resume")
 local launch = {}
 
 export type Placement = "tab" | "right" | "down"
 
-function launch.open(pane: number, cwd: string, command: string, placement: Placement, resuming: boolean, alive: () -> boolean, fallback: () -> ())
-	local bin = updates.tern_executable()
+function launch.open(pane: number, cwd: string, command: string, placement: Placement, resuming: boolean, alive: () -> boolean, fallback: () -> (), followed: number?)
+	local bin = tern_executable()
 	local function run(argv: {string}, cb: (any) -> ())
 		local finished = false
 		local started, err = pcall(tern.process.run, argv, {timeout_ms = 10000}, function(result)
@@ -60,11 +60,11 @@ function launch.open(pane: number, cwd: string, command: string, placement: Plac
 					if block.id == pane then
 						local target = pane
 						if placement ~= "tab" then
-							-- Split the existing work area instead of dividing the sidebar.
+							-- Prefer the followed shell only if it still belongs to this tab.
 							for _, sibling in tab.blocks do
 								if sibling.id ~= pane and sibling.program ~= "tern-projects.panel" then
-									target = sibling.id
-									break
+									if target == pane then target = sibling.id end
+									if sibling.id == followed then target = sibling.id; break end
 								end
 							end
 						end

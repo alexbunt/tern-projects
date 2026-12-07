@@ -29,7 +29,7 @@
 	&.sf-main > [data-role="tern-projects.rows"] > .sf-list-scroll {
 		height: 100%;
 		max-height: none !important;
-		padding: 0 6px 16px 2px;
+		padding: 0 14px 16px 2px;
 		/* Rows scrolling under the dock fade out instead of being cut mid-line. */
 		mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent);
 	}
@@ -40,19 +40,46 @@
 	.tp-ws-menu { display: flex; flex-direction: column; gap: 8px; padding: 12px; }
 	.tp-ws-menu .tp-btn { justify-content: flex-start; }
 	.tp-ws-form { max-height: 58vh; overflow-y: auto; padding-right: 14px; }
-	.tp-ws-source { display: flex; flex-direction: column; gap: 6px; padding: 14px 8px 3px; }
-	[data-role="tern-projects.rows"] .sf-item[data-role="tern-projects.workspace-row"] {
-		display: grid;
-		grid-template-columns: auto minmax(0, 1fr);
-		column-gap: 8px;
-		row-gap: 3px;
-		min-height: 46px;
-		padding-top: 5px;
-		padding-bottom: 5px;
+	.tp-ws-status { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; color: var(--t3); }
+	.tp-ws-status-t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.tp-ws-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--t3); }
+	.tp-ws-dot.on { background: var(--accent); }
+	.tp-ws-dot.bad { background: var(--bad); }
+	.tp-ws-folder { padding: 6px 8px 2px 22px; color: var(--t3); }
+	/* One line per workspace: name, status, age. The name keeps up to 60 %; the status takes what is left. */
+	[data-role="tern-projects.rows"] .sf-item[data-role^="tern-projects.ws-row"] {
+		display: flex;
+		align-items: center;
+		.sf-item-ic { flex: none; }
+		.sf-item-label { flex: 0 1 auto; max-width: 60%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+		.sf-item-detail { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
+		.sf-item-value { flex: none; margin-left: auto; }
+		/* A tree: every row keeps the project chevron's slot; a workspace holding agents or forks draws it. */
+		&::before {
+			content: "";
+			flex: none;
+			width: 5px;
+			height: 5px;
+			margin: 0 0 0 1px;
+			border-right: 1.5px solid transparent;
+			border-bottom: 1.5px solid transparent;
+			transform: rotate(-45deg);
+			transition: transform 160ms var(--ease);
+		}
+		&[data-role$="-open"]::before, &[data-role$="-folded"]::before { border-color: var(--t3); }
+		&[data-role$="-open"]::before { transform: rotate(45deg) translate(-1px, -1px); }
 	}
-	[data-role="tern-projects.rows"] .sf-item[data-role="tern-projects.workspace-row"] .sf-item-ic { grid-column: 1; grid-row: 1; }
-	[data-role="tern-projects.rows"] .sf-item[data-role="tern-projects.workspace-row"] .sf-item-label { grid-column: 2; grid-row: 1; }
-	[data-role="tern-projects.rows"] .sf-item[data-role="tern-projects.workspace-row"] .sf-item-detail { grid-column: 2; grid-row: 2; font-size: 11px; white-space: normal; }
+	/* Each level's chevron sits under its parent's icon; group actions line up with the workspace icons. */
+	[data-role="tern-projects.rows"] .sf-item[data-role^="tern-projects.ws-row-1"] { padding-left: 22px; }
+	[data-role="tern-projects.rows"] .sf-item[data-role^="tern-projects.ws-row-2"],
+	[data-role="tern-projects.rows"] .sf-item[data-role="tern-projects.more-ws"] { padding-left: 38px; }
+	[data-role="tern-projects.rows"] .sf-item[data-role^="tern-projects.ws-row-3"] { padding-left: 54px; }
+	[data-role="tern-projects.rows"] {
+		.sf-t-warning { color: var(--warn); }
+		.sf-t-accent { color: var(--accent); }
+		.sf-t-error { color: var(--bad); }
+		.sf-t-success { color: var(--ok); }
+	}
 	[data-role="tern-projects.workspace-path"] { font: 12px var(--mono); overflow-wrap: anywhere; }
 	.tp-row { display: flex; align-items: center; gap: 6px; }
 
@@ -215,8 +242,8 @@
 		.sf-item[data-role="tern-projects.child"],
 		.sf-item[data-role="tern-projects.child-note"],
 		.sf-item[data-role="tern-projects.more"] { padding-left: 22px; }
-		.sf-item[data-role="tern-projects.more"] .sf-item-label { color: var(--t2); font-size: 12.5px; }
-		.sf-item[data-role="tern-projects.more"] .sf-item-ic { color: var(--t3); }
+		.sf-item[data-role^="tern-projects.more"] .sf-item-label { color: var(--t2); font-size: 12.5px; }
+		.sf-item[data-role^="tern-projects.more"] .sf-item-ic { color: var(--t3); }
 		.sf-item[data-role="tern-projects.note"],
 		.sf-item[data-role="tern-projects.child-note"] { opacity: 1; }
 		.sf-item[data-role="tern-projects.note"] .sf-item-label,
@@ -315,7 +342,7 @@
 	.tp-dock-a { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0 0 24px; }
 
 	/* Settings ------------------------------------------------------------------------ */
-	.tp-settings { display: flex; flex: 1 1 0; flex-direction: column; gap: 6px; min-height: 0; overflow: auto; padding-bottom: 12px; }
+	.tp-settings { display: flex; flex: 1 1 0; flex-direction: column; gap: 6px; min-height: 0; overflow: auto; padding: 0 14px 12px 0; }
 	.tp-sec-t { margin: 12px 8px 0; font: 600 11.5px var(--sans); color: var(--t3); }
 	.tp-sec-t:first-child { margin-top: 2px; }
 	.tp-card { --tp-surface: var(--card); display: flex; flex-direction: column; border-radius: 10px; background: var(--card); box-shadow: 0 0 0 1px var(--l2); }
@@ -397,6 +424,8 @@
 
 	/* Overlay cards and menus: opaque like Tern's sheets, never see-through. */
 	.sf-overlay[data-role^="tern-projects."] .sf-ov-card { --tp-surface: var(--card); background: var(--card); backdrop-filter: none; }
+	/* Tern overlays scrollbars on top of their scrollports; keep content clear of the thumb. */
+	.sf-list-scroll, .sf-ov-body, .pk-scroll, .tp-ws-form { padding-right: 14px; }
 	.sf-ov-title { font: 600 13px var(--sans); }
 	[data-role="tern-projects.menu"] .sf-item { min-height: 28px; padding: 0 8px; gap: 8px; border-radius: 6px; font-size: 13px; }
 	[data-role="tern-projects.menu"] .sf-item .sf-item-ic { color: var(--t2); }

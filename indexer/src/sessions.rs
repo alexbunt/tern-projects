@@ -2,15 +2,16 @@
 use crate::{
     db, git,
     library::{self, Library},
-    model::{project_label, Assignment, SessionJson},
+    model::{project_label, Assignment, ForkedFrom, SessionJson},
 };
 use anyhow::{Context, Result};
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
 use serde_json::{json, Value};
 use std::path::Path;
 
-const COLUMNS:&str = "s.uid,s.agent,s.id,s.title,s.cwd,s.project_root,s.worktree_root,s.branch,s.model,s.created_ms,s.updated_ms,s.messages,s.last_assistant,s.resume";
-const JOIN: &str = " LEFT JOIN library.chat_state cs ON cs.uid=s.uid ";
+// A name given in Projects replaces the harness title; `original_title` keeps the harness's own.
+const COLUMNS:&str = "s.uid,s.agent,s.id,COALESCE(ct.title,s.title),s.cwd,s.project_root,s.worktree_root,s.branch,s.model,s.created_ms,s.updated_ms,s.messages,s.last_assistant,s.resume";
+const JOIN: &str = " LEFT JOIN library.chat_state cs ON cs.uid=s.uid LEFT JOIN library.project_pins pp ON pp.uid=s.uid LEFT JOIN library.chat_titles ct ON ct.uid=s.uid ";
 // Ignored source folders hide chats everywhere, before counts and paging.
 const SHOWN: &str = "s.uid NOT IN (SELECT uid FROM temp.ignored_uids)";
 const VISIBLE: &str =
@@ -54,6 +55,10 @@ fn rows(conn: &Connection, sql: &str, values: &[SqlValue], home: &str) -> Result
             let root: String = r.get(5)?;
             let assigned: Option<i64> = r.get(18)?;
             let raw: String = r.get(13)?;
+            let project_pinned_ms: Option<i64> = r.get(19)?;
+            let fork_uid: Option<String> = r.get(21)?;
+            let fork_title: Option<String> = r.get(22)?;
+            let fork_created_ms: Option<i64> = r.get(23)?;
             let resume = serde_json::from_str(&raw).map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(
                     13,
@@ -84,13 +89,25 @@ fn rows(conn: &Connection, sql: &str, values: &[SqlValue], home: &str) -> Result
                     mode: r.get(17)?,
                     project_id: assigned.map(|i| i.to_string()),
                 },
+                project_pinned: project_pinned_ms.is_some(),
+                project_pinned_ms,
+                original_title: r.get(20)?,
+                forked_from: fork_uid.map(|uid| ForkedFrom { uid, title: fork_title, created_ms: fork_created_ms }),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
+// A fork names the chat it came from, by its Projects name when it has one; a source in an ignored folder stays
+// unnamed, like the chat itself.
 fn select(snippet: &str) -> String {
-    format!("SELECT {COLUMNS},{snippet},cs.pinned_ms,cs.archived_ms,COALESCE(cs.assignment,'automatic'),cs.project_id FROM sessions s")
+    format!("SELECT {COLUMNS},{snippet},cs.pinned_ms,cs.archived_ms,COALESCE(cs.assignment,'automatic'),cs.project_id,pp.pinned_ms,CASE WHEN ct.title IS NULL THEN NULL ELSE s.title END,sf.parent_uid,COALESCE(pct.title,ps.title),ps.created_ms FROM sessions s LEFT JOIN session_forks sf ON sf.uid=s.uid LEFT JOIN sessions ps ON ps.uid=sf.parent_uid AND ps.uid NOT IN (SELECT uid FROM temp.ignored_uids) LEFT JOIN library.chat_titles pct ON pct.uid=ps.uid")
+}
+/// Chats pinned in their project or folder lead it, newest pin first; the rest keep their order.
+fn pins_first<'a>(chats: impl Iterator<Item = &'a SessionJson>) -> Vec<&'a SessionJson> {
+    let mut chats: Vec<_> = chats.collect();
+    chats.sort_by_key(|s| std::cmp::Reverse(s.project_pinned_ms));
+    chats
 }
 fn page(limit: i64, offset: i64) -> Result<()> {
     anyhow::ensure!(
@@ -112,6 +129,21 @@ fn members(conn: &Connection, lib: &Library, project_id: &str) -> Result<()> {
         let assignment: String = r.get(2)?;
         if membership.matches(project_id, &uid, &cwd, &assignment, r.get(3)?) {
             insert.execute([uid])?;
+        }
+    }
+    Ok(())
+}
+/// Chats whose name in Projects holds every search word, ignoring case.
+fn renamed_hits(conn: &Connection, words: &[String]) -> Result<()> {
+    conn.execute_batch("CREATE TEMP TABLE renamed_hits(uid TEXT PRIMARY KEY);")?;
+    let words: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+    let mut stmt = conn.prepare("SELECT uid,title FROM library.chat_titles")?;
+    let mut insert = conn.prepare("INSERT INTO temp.renamed_hits(uid) VALUES(?)")?;
+    let mut records = stmt.query([])?;
+    while let Some(r) = records.next()? {
+        let title = r.get::<_, String>(1)?.to_lowercase();
+        if words.iter().all(|w| title.contains(w.as_str())) {
+            insert.execute([r.get::<_, String>(0)?])?;
         }
     }
     Ok(())
@@ -174,11 +206,15 @@ pub fn query(db_path: &Path, home: &str, q: Query<'_>) -> Result<Value> {
     let mut joins = JOIN.to_owned();
     let mut conditions = vec![VISIBLE.to_owned()];
     let mut values: Vec<SqlValue> = vec![];
-    if !fts.is_empty() {
-        joins.push_str(" JOIN sessions_fts f ON f.rowid=s.rowid ");
-        conditions.push("sessions_fts MATCH ?".into());
-        values.push(fts.clone().into());
-    }
+    let hits = if fts.is_empty() {
+        ""
+    } else {
+        renamed_hits(&conn, &tokens)?;
+        joins.push_str(" LEFT JOIN hits f ON f.rowid=s.rowid ");
+        conditions.push("(f.rowid IS NOT NULL OR s.uid IN (SELECT uid FROM temp.renamed_hits))".into());
+        values.push(fts.into());
+        "WITH hits AS MATERIALIZED (SELECT rowid,snippet(sessions_fts,1,char(1),char(2),'…',12) AS snippet,bm25(sessions_fts,10.0,1.0) AS score FROM sessions_fts WHERE sessions_fts MATCH ?) "
+    };
     if q.scope != "all" {
         let (column, roots) = scope_roots(q.scope, q.cwd, home);
         conditions.push(format!("{column} IN ({})", vec!["?"; roots.len()].join(",")));
@@ -190,17 +226,13 @@ pub fn query(db_path: &Path, home: &str, q: Query<'_>) -> Result<Value> {
     let where_clause = conditions.join(" AND ");
     let from = format!("{joins} WHERE {where_clause}");
     let total: i64 = conn.query_row(
-        &format!("SELECT count(*) FROM sessions s{from}"),
+        &format!("{hits}SELECT count(*) FROM sessions s{from}"),
         params_from_iter(&values),
         |r| r.get(0),
     )?;
-    let snippet = if fts.is_empty() {
-        "NULL"
-    } else {
-        "snippet(sessions_fts,1,char(1),char(2),'…',12)"
-    };
-    let order = if q.sort == "relevance" && !fts.is_empty() {
-        "bm25(sessions_fts,10.0,1.0),s.updated_ms DESC,s.uid"
+    let snippet = if hits.is_empty() { "NULL" } else { "f.snippet" };
+    let order = if q.sort == "relevance" && !hits.is_empty() {
+        "s.uid IN (SELECT uid FROM temp.renamed_hits) DESC,f.score,s.updated_ms DESC,s.uid"
     } else {
         "s.updated_ms DESC,s.uid"
     };
@@ -209,7 +241,7 @@ pub fn query(db_path: &Path, home: &str, q: Query<'_>) -> Result<Value> {
     let sessions = rows(
         &conn,
         &format!(
-            "{}{from} ORDER BY {order} LIMIT ? OFFSET ?",
+            "{hits}{}{from} ORDER BY {order} LIMIT ? OFFSET ?",
             select(snippet)
         ),
         &values,
@@ -258,14 +290,17 @@ fn projection(
     );
     let (conn, lib) = open(db_path)?;
     let sessions = visible(&conn, home)?;
-    // `recent_cwd` keeps only chats started where Search's Worktree scope would find them.
-    // Ignored sources are already absent from `sessions`, so they stay hidden here too.
-    let recent_roots = recent_cwd.map(|cwd| scope_roots("workspace", cwd, home).1);
-    let recents: Vec<_> = sessions
-        .iter()
-        .filter(|s| recent_roots.as_ref().is_none_or(|roots| roots.contains(&s.worktree_root)))
-        .take(recent as usize)
-        .collect();
+    // This folder uses Search's symlink-aware Worktree scope, with its project pins first.
+    // All Recents keeps the original order.
+    let recents: Vec<_> = if let Some(cwd) = recent_cwd {
+        let (_, roots) = scope_roots("workspace", cwd, home);
+        pins_first(sessions.iter().filter(|s| roots.contains(&s.worktree_root)))
+            .into_iter()
+            .take(recent as usize)
+            .collect()
+    } else {
+        sessions.iter().take(recent as usize).collect()
+    };
     let pinned = rows(
         &conn,
         &format!(
@@ -302,7 +337,7 @@ fn projection(
                 continue;
             }
             let updated = matching.first().map(|s| s.updated_ms).unwrap_or(0);
-            result.push((!matching.is_empty(),updated,p.created_ms,p.id.parse::<i64>()?,json!({"id":p.id,"name":p.name,"icon":p.icon,"folders":p.folders,"hidden":hidden,"count":matching.len(),"updated_ms":updated,"sessions":matching.iter().take(per as usize).collect::<Vec<_>>()})));
+            result.push((!matching.is_empty(),updated,p.created_ms,p.id.parse::<i64>()?,json!({"id":p.id,"name":p.name,"icon":p.icon,"folders":p.folders,"hidden":hidden,"count":matching.len(),"updated_ms":updated,"sessions":pins_first(matching.iter().copied()).into_iter().take(per as usize).collect::<Vec<_>>()})));
         }
         result.sort_by(|a, b| {
             b.0.cmp(&a.0)
@@ -313,20 +348,17 @@ fn projection(
         result.into_iter().map(|r| r.4).collect::<Vec<_>>()
     } else {
         let mut groups: Vec<Value> = Vec::new();
+        let mut members: Vec<Vec<&SessionJson>> = Vec::new();
         let mut positions = std::collections::HashMap::new();
         for s in &sessions {
             let pos=*positions.entry(s.project_root.as_str()).or_insert_with(|| {
-                let pos=groups.len(); groups.push(json!({"root":s.project_root,"label":s.project_label,"count":0,"updated_ms":s.updated_ms,"sessions":[]})); pos
+                let pos=groups.len(); groups.push(json!({"root":s.project_root,"label":s.project_label,"updated_ms":s.updated_ms})); members.push(Vec::new()); pos
             });
-            let g = &mut groups[pos];
-            let count = g["count"].as_i64().context("invalid group count")?;
-            g["count"] = json!(count + 1);
-            if count < per {
-                g["sessions"]
-                    .as_array_mut()
-                    .context("invalid group sessions")?
-                    .push(serde_json::to_value(s)?);
-            }
+            members[pos].push(s);
+        }
+        for (g, chats) in groups.iter_mut().zip(members) {
+            g["count"] = json!(chats.len());
+            g["sessions"] = serde_json::to_value(pins_first(chats.into_iter()).into_iter().take(per as usize).collect::<Vec<_>>())?;
         }
         groups
     };

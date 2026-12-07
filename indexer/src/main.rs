@@ -191,6 +191,11 @@ fn run_index(db_path: &Path, home: &Path) {
 
                         let resume_json = serde_json::to_string(&parsed.resume)?;
                         let uid = format!("{}:{}", agent, parsed.id);
+                        let forked_from = parsed
+                            .forked_from
+                            .as_ref()
+                            .map(|parent| format!("{agent}:{parent}"))
+                            .filter(|parent| *parent != uid);
 
                         db::upsert_session(&conn, &db::UpsertData {
                             uid: &uid,
@@ -210,6 +215,7 @@ fn run_index(db_path: &Path, home: &Path) {
                             resume_json: &resume_json,
                             body: &parsed.body,
                             source_version: &cand.version,
+                            forked_from: forked_from.as_deref(),
                         })?;
                         adapter_changed += 1;
                     }
@@ -312,9 +318,10 @@ fn run_library(db_path: &Path, home: &Path) -> Result<serde_json::Value> {
             sessions::saved_project(db_path, &home_str, saved["project"]["id"].as_str().context("missing saved project ID")?)
         }
         Request::ProjectRemove { id } => library::Library::open(db_path)?.remove_project(&id),
-        Request::ChatUpdate { uid, pinned, archived, assignment } => {
-            library::Library::open(db_path)?.update_chat(&uid, pinned, archived, assignment)
+        Request::ChatUpdate { uid, pinned, archived, assignment, project_pinned } => {
+            library::Library::open(db_path)?.update_chat(&uid, pinned, archived, assignment, project_pinned)
         }
+        Request::ChatRename { uid, title } => library::Library::open(db_path)?.rename_chat(&uid, &title),
         Request::Archived { limit, offset } => sessions::archived(db_path, &home_str, limit, offset),
         Request::SettingsUpdate { default_harness, icon_style } => {
             library::Library::open(db_path)?.update_settings(default_harness, icon_style)

@@ -8,6 +8,11 @@ local c = require("./ui")
 local ui = tern.ui
 local M = {}
 local AVAILABILITY_KEY = "workspace-availability:v1"
+-- The user's open/closed choice per workspace group (`project:<id>`, `source:<folder>`); unset groups use the default.
+local FOLDS_KEY = "workspace-folds:v1"
+-- Right-click actions of a workspace row, in menu order, and the verb each runs.
+local MENU_ORDER = {"new-chat", "show-changes", "fork-workspace…", "preview-apply…", "save-commits-as-branch…", "remove-workspace…"}
+local MENU: {[string]: string} = {["new-chat"] = "open", ["show-changes"] = "changes", ["fork-workspace…"] = "fork", ["preview-apply…"] = "preview", ["save-commits-as-branch…"] = "branch", ["remove-workspace…"] = "remove"}
 local function search_environment(): string
 	local values = {}
 	for _, key in {"PATH", "PATHEXT", "HOME", "USERPROFILE", "LOCALAPPDATA"} do
@@ -88,6 +93,44 @@ local function note_paths(title: string, paths: {any}): {any}
 	return kids
 end
 local function append(out: {any}, nodes: {any}) for _, node in nodes do table.insert(out, node) end end
+-- Projects and workspaces start open and Not in a project sources start folded; only the user's own choices are
+-- stored. A workspace (`workspace:<name>`) folds only while it has agents or forks under it.
+local function is_open(w: any, key: string): boolean
+	local choice = w.folds[key]
+	if type(choice) == "boolean" then return choice end
+	return string.sub(key, 1, 8) == "project:" or string.sub(key, 1, 10) == "workspace:"
+end
+local function set_open(w: any, key: string, open: boolean)
+	-- Plugin-level memory, like the Recents scope: a reopened panel has no saved view state. Another panel may
+	-- have stored other groups since this one loaded, so only this group's choice is merged in.
+	local ok, stored = pcall(tern.kv.get, FOLDS_KEY)
+	local folds = if ok and type(stored) == "table" then stored else {}
+	folds[key] = open
+	w.folds = folds
+	pcall(tern.kv.set, FOLDS_KEY, folds)
+end
+-- OVNFS reports UTC RFC 3339 times. Tern's os.time reads a date table as local time, so count days from
+-- the civil date instead (Howard Hinnant's days_from_civil).
+local function touched_ms(checkout: any): number
+	local y, mo, d, h, mi, sec = string.match(checkout.touched or "", "^(%d+)%-(%d+)%-(%d+)T(%d+):(%d+):(%d+)")
+	if not y then return 0 end
+	local year, month = tonumber(y) :: number, tonumber(mo) :: number
+	if month <= 2 then year -= 1 end
+	local era = year // 400
+	local yoe = year - era * 400
+	local doy = (153 * (if month > 2 then month - 3 else month + 9) + 2) // 5 + (tonumber(d) :: number) - 1
+	local days = era * 146097 + yoe * 365 + yoe // 4 - yoe // 100 + doy - 719468
+	return ((days * 24 + (tonumber(h) :: number)) * 60 + (tonumber(mi) :: number)) * 60000 + (tonumber(sec) :: number) * 1000
+end
+-- Upstream counts all unreturned commits across HEAD and retained refs.
+local function counts(w: any, checkout: any): (any, number, number, boolean)
+	local cached = w.cache[checkout.name]
+	local info = cached and cached.info
+	local failed = cached ~= nil and (cached.error ~= nil or (info ~= nil and type(info.error) == "string"))
+	if not info then return nil, 0, 0, failed end
+	local git = if type(info.commits) == "table" then info.commits else nil
+	return info, #(info.changes or {}), if git then git.count or 0 else 0, failed
+end
 local function result_body(data: any): {any}
 	local merged, conflicts, untouched = {}, {}, {}
 	for _, item in data.applied or {} do table.insert(merged, item.path) end
@@ -141,6 +184,9 @@ function M.init(s: any, live: (any) -> boolean, launch: (any, string, boolean?) 
 	end
 	s.workspaces = {available = available, on_missing = on_missing, detection = 0, state = "loading", membership = "loading", library_seq = 0, projects = {}, roots = {}, checkouts = {}, cache = {}, agents = {}, locations = {}, order = {}, rows = {}, seq = 0, flow = 0, live = live, launch = launch, add_project = add_project, active = false, busy = false}
 	s.workspaces.cached_available = ok and type(cached) == "table" and cached.available == true
+	local folds_ok, folds = pcall(tern.kv.get, FOLDS_KEY)
+	s.workspaces.folds = if folds_ok and type(folds) == "table" then folds else {}
+	s.workspaces.groups = {}
 end
 local function alive(s: any): boolean return s.workspaces.live(s) end
 local function availability(s: any, available: boolean, path: string?)
@@ -355,6 +401,63 @@ local function operate(s: any, req: any, checkout: any?, cb: (any) -> ())
 	end
 	enqueue(req)
 end
+-- Clean up: remove a group's unchanged workspaces after one confirmation, each through Remove's own guards.
+local function cleanup_dialog(s: any, key: string)
+	local w = s.workspaces
+	local entry = w.groups[key]
+	if not entry or #entry.clean == 0 then return end
+	close(w)
+	local names = {}
+	for _, it in entry.clean do table.insert(names, it.checkout.name) end
+	local body = {c.note("Remove these workspaces from " .. entry.label .. "? Each has no source changes, no commits to save and no live agent. Source folders are not deleted.")}
+	append(body, note_paths("Workspaces", names))
+	table.insert(body, c.note("Ignored files, caches (including node_modules), and files over 100 MB are NOT counted in source changes. They are deleted too.", "warning"))
+	dialog(w, "cleanup", "Clean up " .. entry.label, body, {{id = "cancel", label = "Cancel"}, {id = "cleanup", label = "Remove " .. tostring(#names), variant = "danger"}}, {items = table.clone(entry.clean)})
+end
+local function run_cleanup(s: any, items: {any})
+	local w = s.workspaces
+	if w.busy or w.external_busy then failure(s, "A workspace operation is still running. Refresh before trying again."); return end
+	w.busy = true; w.error = nil
+	local removed, skipped, index = {}, {}, 0
+	local seq, confirm = w.seq, w.dialog
+	local function step()
+		index += 1
+		local it = items[index]
+		-- Leaving Workspaces stops the batch: a removal already sent finishes, none is started after it.
+		if it and (not alive(s) or not w.active or w.seq ~= seq) then
+			for i = index, #items do table.insert(skipped, {path = items[i].checkout.name, reason = "Not removed: Workspaces was left"}) end
+			it = nil
+		end
+		if not it then
+			w.busy = false; w.cache = {}
+			if not alive(s) then return end
+			-- Never replace a dialog opened since the confirmation.
+			local own = w.active and (w.dialog == confirm or w.dialog == nil)
+			if #skipped == 0 then
+				if w.dialog == confirm then close(w) end
+				s.cx:toast("success", if #removed == 1 then "Workspace removed" else tostring(#removed) .. " workspaces removed", table.concat(removed, ", "))
+			elseif own then
+				local body = {}
+				append(body, note_paths("Removed", removed))
+				append(body, note_paths("Skipped", skipped))
+				dialog(w, "result", "Clean up result", body, {{id = "cancel", label = "Close"}})
+			else
+				local names = {}
+				for _, item in skipped do table.insert(names, item.path) end
+				s.cx:toast("info", "Clean up: " .. tostring(#removed) .. " removed, " .. tostring(#skipped) .. " skipped", table.concat(names, ", "))
+			end
+			M.refresh(s); s.cx:render()
+			return
+		end
+		local req = payload(it.checkout, "remove"); req.expected = it.token
+		-- Each removal takes its own queue slot and a fresh agent/listing authorization, like Remove.
+		request(req, function(_data, err)
+			if err then table.insert(skipped, {path = it.checkout.name, reason = fmt.error(err)}) else table.insert(removed, it.checkout.name) end
+			step()
+		end, function() return true end, function(done) authorize(s, req, it.checkout, done) end)
+	end
+	step()
+end
 local function buttons(): {any} return {{id = "cancel", label = "Cancel"}} end
 local function form(s: any, kind: string, checkout: any?, source: string?)
 	local w = s.workspaces
@@ -376,8 +479,7 @@ local function show(s: any, checkout: any, kind: string)
 			local body = result_body(data)
 			table.insert(body, c.note("This preview does not write files. Applying writes clean changes and conflict markers into the target folder."))
 			if data.details.commits and type(data.details.commits) == "table" and data.details.commits.count > 0 then table.insert(body, c.note(tostring(data.details.commits.count) .. " commits are not carried by Apply. Save them as a new branch separately.", "warning")) end
-			if type(data.error) == "string" then table.insert(body, c.banner("git-error", "error", "warn", data.error)) end
-			dialog(w, "apply", "Preview apply: " .. checkout.name, body, {{id = "cancel", label = "Cancel"}, {id = "apply", label = "Apply to source", variant = "primary", disabled = type(data.error) == "string"}}, {checkout = checkout, info = data})
+			dialog(w, "apply", "Preview apply: " .. checkout.name, body, {{id = "cancel", label = "Cancel"}, {id = "apply", label = "Apply to source", variant = "primary"}}, {checkout = checkout, info = data})
 		elseif kind == "remove" then
 			local body = {c.note("Remove " .. checkout.path .. "? The source folder is not deleted."), c.note("Ignored files, caches (including node_modules), and files over 100 MB are NOT counted in source changes. They are deleted too. Unreturned commits are lost unless saved as a branch.", "warning")}
 			append(body, info_body(data))
@@ -398,6 +500,7 @@ local function submit(s: any, id: string)
 		form(s, "save-remove", checkout, nil); w.dialog.info = info
 		return
 	end
+	if id == "cleanup" then run_cleanup(s, d.items); return end
 	local checkout, req = d.checkout, nil
 	if id == "submit" then
 		local text = d.field.text
@@ -438,7 +541,9 @@ local function choose(s: any, verb: string, key: string)
 		end, function() return alive(s) and w.active and w.flow == flow end)
 		return
 	end
-	if verb == "select" then w.selected = key; return end
+	if verb == "toggle" then set_open(w, key, not is_open(w, key)); w.selected = key; return end
+	if verb == "fold" then set_open(w, "workspace:" .. key, not is_open(w, "workspace:" .. key)); return end
+	if verb == "cleanup" then cleanup_dialog(s, key); return end
 	if verb == "agent" then s.cx:open("tern-projects://workspace?focus=" .. key); return end
 	local checkout = target(w, key)
 	if not checkout then return end
@@ -485,8 +590,20 @@ function M.event(s: any, ev: any): boolean
 	if not w.active then return false end
 	if w.dialog and w.dialog.field and (ev.ev == "edit" or ev.ev == "focus") and ev.id == "layer.workspace.form.name" then
 		w.dialog.focus = 0
-		if ev.ev == "edit" then input.edit(w.dialog.field, ev); w.dialog.all = false end
+		-- Native editing places the caret only in the field Tern has focused.
+		if ev.ev == "focus" then s.cx:frame({{"focus", ev.id}})
+		else input.edit(w.dialog.field, ev); w.dialog.all = false end
 		return true
+	end
+	local menu_verb = if ev.ev == "action" then MENU[ev.act or ""] else nil
+	if menu_verb then
+		local key = string.match(ev.id or "", "^main%.workspace%.(.+)$") or string.match(ev.item or "", "^main%.workspace%.(.+)$")
+		local row = if key then w.rows[key] else nil
+		if row and row.kind == "menu" then
+			w.selected = key
+			choose(s, menu_verb, row.key)
+			return true
+		end
 	end
 	if ev.ev == "action" and ev.act == "ws" then
 		local verb, key = string.match(ev.value or "", "^([^:]+):(.*)$")
@@ -495,13 +612,18 @@ function M.event(s: any, ev: any): boolean
 		if verb == "dialog" then
 			local d = w.dialog
 			if d and d.kind == "menu" then choose(s, key, d.checkout.name) else submit(s, key) end
-		else choose(s, verb, key) end
+		else
+			-- A row's own click replaces list selection; folding keeps the keyboard on the clicked row.
+			local row = string.match(ev.id or "", "^main%.workspace%.(.+)$") or string.match(ev.item or "", "^main%.workspace%.(.+)$")
+			if verb == "fold" and row and w.rows[row] then w.selected = row end
+			choose(s, verb, key)
+		end
 		return true
 	end
 	if (ev.ev == "select" or ev.ev == "activate") and ev.id == "main.workspace" then
 		local key = string.match(ev.item or "", "^main%.workspace%.(.+)$") or ev.item
 		w.selected = key
-		if ev.ev == "activate" and w.rows[key] then choose(s, w.rows[key].kind, w.rows[key].key) end
+		if ev.ev == "activate" and w.rows[key] then choose(s, if w.rows[key].fold then "fold" else w.rows[key].kind, w.rows[key].key) end
 		return true
 	end
 	return false
@@ -528,22 +650,39 @@ function M.key(s: any, k: any): boolean
 	local idx = table.find(w.order, w.selected) or 0
 	if #w.order > 0 and (k.name == "down" or k.name == "up") then w.selected = w.order[math.clamp(idx + (if k.name == "down" then 1 else -1), 1, #w.order)]; return true end
 	local row = w.rows[w.selected or ""]
+	if row and (k.name == "left" or k.name == "right") then
+		local fold = if row.kind == "toggle" then row.key else row.fold
+		if fold and is_open(w, fold) ~= (k.name == "right") then set_open(w, fold, k.name == "right"); return true end
+		if row.kind == "toggle" then return true end
+		-- Left climbs a folded or leaf row to its workspace, then to its group.
+		local up = if k.name == "left" then row.up or row.group else nil
+		if up and w.rows[up] then w.selected = up; return true end
+		return false
+	end
 	if k.name == "n" and (k.meta or (k.ctrl and tern.runtime.os ~= "macos")) then
 		local checkout = if row and row.kind == "menu" then target(w, row.key) else nil
 		if checkout then w.launch(s, checkout.path, k.shift == true) end
 		return checkout ~= nil
 	end
-	if row and k.name == "enter" then choose(s, row.kind, row.key); return true end
+	if row and k.name == "enter" then choose(s, if row.fold then "fold" else row.kind, row.key); return true end
 	if row and k.name == "f10" and k.shift and row.kind == "menu" then choose(s, "menu", row.key); return true end
 	return false
 end
 function M.view(s: any): {any}
-	local w, rows, order, keys = s.workspaces, {}, {}, {}
-	local function row(key: string, label: string, detail: string?, kind: string, value: string, icon: string, depth: number)
-		keys[key] = {kind = kind, key = value}; table.insert(order, key)
-		table.insert(rows, ui.node("item", {key = key, label = string.rep("\u{00a0}\u{00a0}", depth) .. label, detail = detail, icon = icon, role = "tern-projects.workspace-row", title = label .. (if detail then "\n" .. detail else ""), actions = {click = act(kind, value)}}))
+	local w, rows, order, keys, groups = s.workspaces, {}, {}, {}, {}
+	local group: string? = nil
+	local function item(key: string, kind: string, value: string, props: any)
+		keys[key] = {kind = kind, key = value, group = group}; table.insert(order, key)
+		props.key = key
+		props.actions = props.actions or {click = act(kind, value)}
+		table.insert(rows, ui.node("item", props))
 	end
-	local nodes: {any} = {ui.el("div", {key = "wsbar", class = "tp-bar"}, {c.note("OVNFS · " .. w.state), c.grow(), c.button("Add project", "create", {size = "sm", icon = "plus"}), c.icon_button("redo", act("refresh"), "Refresh workspaces", {size = "sm"})})}
+	local running = w.state == "running"
+	local status = ui.el("div", {class = "tp-ws-status", title = "OVNFS " .. w.state}, {
+		ui.el("span", {class = "tp-ws-dot " .. (if running then "on" elseif w.state == "error" then "bad" else "off")}),
+		ui.el("span", {class = "tp-ws-status-t", text = "OVNFS · " .. (if running then fmt.plural(#w.checkouts, "workspace") else w.state)}),
+	})
+	local nodes: {any} = {ui.el("div", {key = "wsbar", class = "tp-bar"}, {status, c.grow(), c.button("Add project", "create", {size = "sm", icon = "plus"}), c.icon_button("redo", act("refresh"), "Refresh workspaces", {size = "sm"})})}
 	if w.state ~= "running" then
 		local text = if w.state == "loading" then "Checking OVNFS…" elseif w.state == "stopped" then "OVNFS is not running" else "OVNFS error"
 		table.insert(nodes, c.banner("ws-status", if w.state == "error" then "error" else "info", nil, text .. (if w.state ~= "stopped" and w.status_error then ": " .. fmt.error(w.status_error) else ""), if w.state == "stopped" then {c.button("Start", act("start"), {size = "sm", variant = "primary"})} else nil))
@@ -554,47 +693,171 @@ function M.view(s: any): {any}
 	if w.membership == "loading" then table.insert(nodes, c.banner("ws-membership", "info", nil, "Loading Mine projects and workspace membership…"))
 	elseif w.membership == "error" then table.insert(nodes, c.banner("ws-membership", "error", "warn", "Cannot load workspace project membership: " .. fmt.error(w.membership_error))) end
 	local agents = grouped_agents(w)
+	local touched: {[string]: number} = {}
+	for _, checkout in w.checkouts do touched[checkout.name] = touched_ms(checkout) end
+	local function newest(list: {any})
+		table.sort(list, function(a, b)
+			if touched[a.name] ~= touched[b.name] then return touched[a.name] > touched[b.name] end
+			return a.name < b.name
+		end)
+	end
+	local function joined(parts: {any}): {any}?
+		if #parts == 0 then return nil end
+		local out = {}
+		for i, part in parts do
+			if i > 1 then table.insert(out, ui.span(" · ", "muted")) end
+			table.insert(out, part)
+		end
+		return out
+	end
+	-- What a group shows while folded, and which of its workspaces Clean up may remove.
+	local function summarize(checkouts: {any}): any
+		local out = {count = #checkouts, commits = 0, working = 0, waiting = 0, clean = {}}
+		for _, checkout in checkouts do
+			local info, changes, commits, failed = counts(w, checkout)
+			out.commits += commits
+			local live = false
+			for _, agent in agents[checkout.name] or {} do
+				if agent.state == "working" then out.working += 1 elseif agent.state == "waiting_input" then out.waiting += 1 end
+				if agent.live then live = true end
+			end
+			if info and not failed and changes == 0 and commits == 0 and not live then table.insert(out.clean, {checkout = checkout, token = info.token}) end
+		end
+		return out
+	end
+	local function header(key: string, label: string, icon: string, summary: any, title: string): boolean
+		group = key
+		groups[key] = {label = label, clean = summary.clean}
+		local open = is_open(w, key)
+		local attention = {}
+		if not open then
+			if summary.waiting > 0 then table.insert(attention, ui.span(tostring(summary.waiting) .. " waiting", "warning")) end
+			if summary.working > 0 then table.insert(attention, ui.span(tostring(summary.working) .. " working", "accent")) end
+			if summary.commits > 0 then table.insert(attention, ui.span(fmt.plural(summary.commits, "commit") .. " to save", "warning")) end
+		end
+		item(key, "toggle", key, {label = label, detail = joined(attention), icon = icon, value = if summary.count > 0 then tostring(summary.count) else nil, title = title,
+			role = if open then "tern-projects.project-open" else "tern-projects.project", actions = {click = act("toggle", key), dblclick = "ignore"}})
+		return open
+	end
+	local function depth_role(depth: number): string return "tern-projects.ws-row-" .. tostring(math.min(depth, 3)) end
+	local labels = {working = "Working", waiting_input = "Waiting for you", idle = "Idle", done = "Done", failed = "Failed", exited = "Exited"}
+	local tones = {working = "accent", waiting_input = "warning", failed = "error", done = "success"}
+	local icons = {working = "play", waiting_input = "bell", failed = "warn", done = "check", idle = "prompt", exited = "power"}
 	local function checkout_rows(prefix: string, checkouts: {any})
-		local seen = {}
-		local function checkout_row(checkout: any, depth: number)
+		local seen, names, kids = {}, {}, {}
+		for _, checkout in checkouts do names[checkout.name] = true end
+		for _, checkout in checkouts do
+			local parent = checkout.parent_name
+			if parent and names[parent] then kids[parent] = kids[parent] or {}; table.insert(kids[parent], checkout) end
+		end
+		-- A folded workspace hides its agents and forks; its line counts what they hold.
+		local function hide(checkout: any, tally: any)
+			for _, agent in agents[checkout.name] or {} do
+				if agent.state == "working" or agent.state == "waiting_input" then tally[agent.state] += 1 else tally.agents += 1 end
+			end
+			for _, child in kids[checkout.name] or {} do
+				if not seen[child.name] then seen[child.name] = true; tally.forks += 1; hide(child, tally) end
+			end
+		end
+		local function checkout_row(checkout: any, depth: number, up: string?)
 			if seen[checkout.name] then return end
 			seen[checkout.name] = true
-			local cached = w.cache[checkout.name]
-			local info = cached and cached.info
-			local count = if info then tostring(#(info.changes or {})) else "…"
-			local description = count .. " source changes"
-			if info and info.commits and type(info.commits) == "table" then description ..= " · " .. tostring(info.commits.count) .. " commits not brought back" end
-			if cached and (cached.error or (info and type(info.error) == "string")) then description ..= " · details unavailable" end
-			description ..= " · " .. string.sub(checkout.touched, 1, 19):gsub("T", " ")
-			row("checkout:" .. prefix .. checkout.name, checkout.name, description, "menu", checkout.name, if depth > 1 then "branch" else "folder-open", depth)
+			local key = "checkout:" .. prefix .. checkout.name
+			local fold = if agents[checkout.name] or kids[checkout.name] then "workspace:" .. checkout.name else nil
+			local open = fold == nil or is_open(w, fold)
+			local tally = {working = 0, waiting_input = 0, agents = 0, forks = 0}
+			if not open then hide(checkout, tally) end
+			local info, changes, commits, failed = counts(w, checkout)
+			local parts = {}
+			if tally.waiting_input > 0 then table.insert(parts, ui.span(tostring(tally.waiting_input) .. " waiting", "warning")) end
+			if tally.working > 0 then table.insert(parts, ui.span(tostring(tally.working) .. " working", "accent")) end
+			if commits > 0 then table.insert(parts, ui.span(fmt.plural(commits, "commit") .. " to save", "warning")) end
+			if changes > 0 then table.insert(parts, ui.span(tostring(changes) .. " changed")) end
+			if failed then table.insert(parts, ui.span("details unavailable", "error")) end
+			local clean = info ~= nil and not failed and changes == 0 and commits == 0
+			if clean then table.insert(parts, ui.span("No changes", "muted"))
+			elseif not info and not failed then table.insert(parts, ui.span("…", "muted")) end
+			if tally.agents > 0 then table.insert(parts, ui.span(fmt.plural(tally.agents, "agent"), "muted")) end
+			if tally.forks > 0 then table.insert(parts, ui.span(fmt.plural(tally.forks, "fork"), "muted")) end
+			local ms = touched[checkout.name]
+			local tip = {checkout.name, if info then tostring(changes) .. " source changes · " .. tostring(commits) .. " commits not brought back" else "Reading changes…"}
+			if ms > 0 then table.insert(tip, "Last touched " .. os.date("%Y-%m-%d %H:%M", ms // 1000)) end
+			table.insert(tip, checkout.path)
+			if fold then table.insert(tip, "Click to " .. (if open then "fold" else "unfold") .. "; right-click for actions") end
+			local menu = {}
+			for _, id in MENU_ORDER do if id ~= "save-commits-as-branch…" or checkout.git then table.insert(menu, id) end end
+			-- Like a folder in a file tree: a workspace holding rows folds on click, its actions stay on right-click.
+			item(key, "menu", checkout.name, {
+				label = if clean then {ui.span(checkout.name, "muted")} else checkout.name, detail = joined(parts), value = if ms > 0 then fmt.age(ms) else nil,
+				icon = if depth > 1 then "branch" elseif fold and open then "folder-open" else "folder",
+				role = depth_role(depth) .. (if not fold then "" elseif open then "-open" else "-folded"), title = table.concat(tip, "\n"),
+				actions = {click = act(if fold then "fold" else "menu", checkout.name), menu = menu, dblclick = if fold then "ignore" else nil},
+			})
+			keys[key].fold = fold; keys[key].up = up
+			if not open then return end
 			for _, agent in agents[checkout.name] or {} do
-				local labels = {working = "Working", waiting_input = "Waiting for you", idle = "Idle", done = "Done", failed = "Failed", exited = "Idle"}
-				row("agent:" .. prefix .. tostring(agent.pane), labels[agent.state] or labels.idle, agent.title, "agent", tostring(agent.pane), if agent.state == "working" then "play" elseif agent.state == "waiting_input" then "bell" elseif agent.state == "failed" then "warn" else "circle", depth + 1)
+				local name = agent.title or "Agent"
+				-- A bare program path says less than the program's name.
+				if string.find(name, "^[/~]") then name = fmt.basename(name) end
+				local state = labels[agent.state] or labels.idle
+				local value = {ui.span(state, tones[agent.state] or "muted")}
+				-- A closed pane's row is only its unseen result; clicking it clears it.
+				if agent.closed then table.insert(value, ui.span(" · closed", "muted")) end
+				local agent_key = "agent:" .. prefix .. tostring(agent.pane)
+				item(agent_key, "agent", tostring(agent.pane), {
+					label = name, value = value, icon = icons[agent.state] or icons.idle,
+					tone = tones[agent.state], role = depth_role(depth + 1),
+					title = state .. " · " .. tostring(agent.title or "Agent") .. (if agent.closed then "\nIts pane is closed. Click to clear." else ""),
+				})
+				keys[agent_key].up = key
 			end
-			for _, child in checkouts do if child.parent_name == checkout.name then checkout_row(child, depth + 1) end end
+			local children = kids[checkout.name] or {}
+			newest(children)
+			for _, child in children do checkout_row(child, depth + 1, key) end
 		end
-		for _, checkout in checkouts do if not checkout.parent_name then checkout_row(checkout, 1) end end
+		-- A fork whose parent is gone or in another group starts its own line; nothing is hidden.
+		local roots = {}
+		for _, checkout in checkouts do if not checkout.parent_name or not names[checkout.parent_name] then table.insert(roots, checkout) end end
+		newest(roots)
+		for _, checkout in roots do checkout_row(checkout, 1) end
 		for _, checkout in checkouts do checkout_row(checkout, 1) end
+	end
+	local function cleanup_row(key: string, summary: any)
+		if #summary.clean == 0 then return end
+		item("synthetic:" .. key .. ":cleanup", "cleanup", key, {label = "Clean up " .. fmt.plural(#summary.clean, "unchanged workspace"), icon = "trash", role = "tern-projects.more-ws",
+			title = "Remove workspaces with no source changes, no commits to save and no live agent"})
 	end
 	local assigned = {}
 	for _, project in w.projects do
-		local project_key = "project:" .. tostring(project.id)
-		-- Workspace projects are always expanded; keep their heading selectable after creation.
-		row(project_key, project.name, nil, "select", project_key, project.icon or "folder", 0)
+		local folders, all, counted = {}, {}, {}
 		for _, folder in project.folders or {} do
-			local prefix = tostring(project.id) .. ":" .. folder .. ":"
 			local resolved = w.roots[folder]
 			local root = resolved and resolved.source
-			local detail = if resolved and resolved.error then "Source unavailable: " .. fmt.error(resolved.error) else "New workspace"
-			row("synthetic:" .. prefix .. "new", fmt.path(folder), detail, "new", folder, "folder-plus", 0)
-			local checkouts = {}
+			local list = {}
 			for _, checkout in w.checkouts do
 				if checkout.source == folder or (root and checkout.source_location == root) then
 					assigned[checkout.name] = true
-					table.insert(checkouts, checkout)
+					table.insert(list, checkout)
+					if not counted[checkout.name] then counted[checkout.name] = true; table.insert(all, checkout) end
 				end
 			end
-			checkout_rows(prefix, checkouts)
+			table.insert(folders, {folder = folder, resolved = resolved, checkouts = list})
+		end
+		local key = "project:" .. tostring(project.id)
+		local summary = summarize(all)
+		-- Kept selectable after creation; folding it keeps its workspaces assigned, only hidden.
+		if header(key, project.name, project.icon or "folder", summary, table.concat(project.folders or {}, "\n")) then
+			for _, f in folders do
+				local prefix = tostring(project.id) .. ":" .. f.folder .. ":"
+				-- One folder is the project itself; several each get a path line.
+				if #folders > 1 then
+					table.insert(rows, ui.el("div", {key = "synthetic:" .. prefix .. "folder", class = "tp-ws-folder"}, {ui.node("text", {text = fmt.path(f.folder), title = f.folder, truncate = "start", role = "tern-projects.workspace-path"})}))
+				end
+				checkout_rows(prefix, f.checkouts)
+				local detail = if f.resolved and f.resolved.error then "Source unavailable: " .. fmt.error(f.resolved.error) else nil
+				item("synthetic:" .. prefix .. "new", "new", f.folder, {label = "New workspace", detail = detail, icon = "plus", role = "tern-projects.more-ws", title = f.folder})
+			end
+			cleanup_row(key, summary)
 		end
 	end
 	local sources, unassigned = {}, {}
@@ -610,22 +873,55 @@ function M.view(s: any): {any}
 	end
 	table.sort(unassigned)
 	if #unassigned > 0 then
+		group = nil
 		table.insert(rows, c.header("synthetic:unassigned", "Not in a project"))
 		for _, source in unassigned do
-			local group = sources[source]
+			local entry = sources[source]
+			local key = "source:" .. source
 			local prefix = "unassigned:" .. source .. ":"
-			table.insert(rows, ui.el("div", {key = "synthetic:" .. prefix .. "source", class = "tp-ws-source"}, {
-				ui.node("text", {text = fmt.path(group.source), title = group.source, lines = 3, role = "tern-projects.workspace-path"}),
-			}))
-			row("synthetic:" .. prefix .. "add", "Add as project", group.source, "add-project", group.source, "plus", 0)
-			checkout_rows(prefix, group.checkouts)
+			local summary = summarize(entry.checkouts)
+			if header(key, fmt.path(entry.source), "folder", summary, entry.source) then
+				checkout_rows(prefix, entry.checkouts)
+				item("synthetic:" .. prefix .. "add", "add-project", entry.source, {label = "Add as project", icon = "plus", role = "tern-projects.more-ws", title = entry.source})
+				cleanup_row(key, summary)
+			end
 		end
 	end
 	if w.membership == "ready" and #w.projects == 0 and #w.checkouts == 0 then table.insert(rows, c.empty("ws-empty", "folder-plus", "Add a project to see its workspaces", "Uses the same curated Mine projects and folders as Projects. Non-Git folders work too.")) end
-	w.rows, w.order = keys, order
+	w.rows, w.order, w.groups = keys, order, groups
 	table.insert(nodes, ui.node("list", {key = "workspace", selected = if w.selected and keys[w.selected] then "main.workspace." .. w.selected else nil, max = 1, role = "tern-projects.rows"}, rows))
 	return nodes
 end
+-- Path for the currently selected Workspaces row (checkout, agent's checkout, group folder/source, or add/new row).
+function M.selected_path(s: any): string?
+	local w = s.workspaces
+	if not w or not w.selected then return nil end
+	local row = w.rows[w.selected]
+	if not row then return nil end
+	if row.verb == "menu" or row.verb == "fold" then
+		local checkout = find(w, row.arg)
+		return if checkout then checkout.path else nil
+	elseif row.verb == "agent" and row.up then
+		local parent = w.rows[row.up]
+		local checkout = if parent then find(w, parent.arg) else nil
+		return if checkout then checkout.path else nil
+	elseif row.verb == "new" or row.verb == "add-project" then
+		return if type(row.arg) == "string" and row.arg ~= "" then row.arg else nil
+	elseif row.verb == "toggle" and type(row.arg) == "string" then
+		local project_id = string.match(row.arg, "^project:(.+)$")
+		if project_id then
+			for _, project in w.projects do
+				if tostring(project.id) == project_id then
+					return if project.folders and project.folders[1] then project.folders[1] else nil
+				end
+			end
+		end
+		local source = string.match(row.arg, "^source:(.+)$")
+		if source then return source end
+	end
+	return nil
+end
+
 function M.layer(s: any): any
 	local w, d = s.workspaces, s.workspaces.dialog
 	if not d then return nil end
@@ -641,6 +937,6 @@ function M.layer(s: any): any
 	if d.kind == "menu" then
 		return ui.node("overlay", {key = "workspace", modal = true, size = "sm", head = d.title, role = "tern-projects.dialog"}, {ui.el("div", {class = "tp-ws-menu"}, choices), c.footer({c.button("Cancel", act("dialog", "cancel"), {variant = "ghost"})})})
 	end
-	return ui.node("overlay", {key = "workspace", modal = true, size = if d.kind == "remove" then "md" else "sm", head = d.title, role = "tern-projects.dialog"}, {ui.el("div", {class = "tp-form tp-ws-form"}, body), c.footer(choices)})
+	return ui.node("overlay", {key = "workspace", modal = true, size = if d.kind == "remove" or d.kind == "cleanup" then "md" else "sm", head = d.title, role = "tern-projects.dialog"}, {ui.el("div", {class = "tp-form tp-ws-form"}, body), c.footer(choices)})
 end
 return M

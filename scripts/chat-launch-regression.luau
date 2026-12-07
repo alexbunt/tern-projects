@@ -2,7 +2,6 @@
 -- `sources` is supplied by test_chat_launch.py; load production modules unchanged.
 local function fixture()
 	local f: any = {now = 100, pending = {}, claims = {}, links = {}, tabs = 0, splits = {}, files = {}, agents = {}, focused = 42}
-	local updates = {tern_executable = function() return "tern" end}
 	local fake: any = {
 		ui = {}, runtime = {os = "macos"},
 		json = {null = {}, decode = function(value) return value end},
@@ -26,10 +25,12 @@ local function fixture()
 			if path == "../lib/chat-launch" then return load("lib/chat-launch") end
 			if path == "../lib/workspaces" then return load("lib/workspaces") end
 			if path == "./lib/workspace-agents" then return load("lib/workspace-agents") end
-			if path == "../lib/updates" or path == "./lib/updates" or path == "./updates" then return updates end
+			if path == "../lib/tern-executable" or path == "./tern-executable" then return function() return "tern" end end
+			if path == "./lib/lone-panel" then return {start = function() end} end
+			if path == "./lib/git-dock" then return {start = function() end, git_for = function() return nil end} end
 			if path == "./lib/fmt" or path == "../lib/fmt" then return {pct = function(v) return v end, unpct = function(v) return v end} end
-			-- The followed terminal folder stays inert here; scripts/test_follow_cwd.py covers it.
-			if path == "./lib/follow-cwd" then return {start = function() end, track = function() end} end
+			-- The real shell tracking is exercised separately in test_follow_cwd.py.
+			if path == "./lib/follow-cwd" then return {start = function() end, track = function() end, followed = function() return f.followed end} end
 			return {}
 		end}, {__index = getfenv()})
 		setfenv(chunk, environment)
@@ -56,6 +57,10 @@ local function fixture()
 	local panel = load("blocks/panel")
 	load("window")
 	f.state = {cx = cx, alive = true, workspaces = {available = false}}
+	f.follow = function(pane)
+		f.followed = pane
+		panel.event(f.state, {ev = "action", act = "follow-pane", value = tostring(pane)}, cx)
+	end
 	f.start = function()
 		f.state.confirm = {kind = "launch", buttons = {}}
 		f.state.pending_plan = {cwd = "/project", command = "codex"}
@@ -114,15 +119,16 @@ assert(#successful.links == 0, "Successful CLI launches must not send a fallback
 for _, direction in {"right", "down"} do
 	local fresh = fixture()
 	fresh.choose_new(direction)
+	fresh.follow(9)
 	fresh.start()
 	fresh.reply(0, {sessions = {{id = 7, tabs = {
 		{blocks = {{id = 99, program = "shell"}}},
-		{blocks = {{id = 42, program = "tern-projects.panel"}, {id = 9, program = "shell"}}},
+		{blocks = {{id = 42, program = "tern-projects.panel"}, {id = 8, program = "shell"}, {id = 9, program = "shell"}}},
 	}}}})
 	local argv = fresh.argv()
-	assert(argv[2] == "split" and argv[3] == "7/9" and argv[4] == direction and argv[8] == "/project" and argv[11] == "codex", "New chat splits the work pane in the chosen direction without resume processing")
+	assert(argv[2] == "split" and argv[3] == "7/9" and argv[4] == direction and argv[8] == "/project" and argv[11] == "codex", "New chat splits the followed terminal in the chosen direction")
 	fresh.choose_new("tab")
-	fresh.panes = {{pane = 99, tab = 2}, {pane = 42, block = "tern-projects.panel", tab = 1}, {pane = 9, tab = 1}}
+	fresh.panes = {{pane = 99, tab = 2}, {pane = 42, block = "tern-projects.panel", tab = 1}, {pane = 8, tab = 1}, {pane = 9, tab = 1}}
 	fresh.reply(1, "")
 	fresh.receive()
 	assert(fresh.tabs == 0 and #fresh.splits == 1 and fresh.splits[1].target == 9 and fresh.splits[1].dir == direction, "Local fallback preserves the requested direction and origin tab")

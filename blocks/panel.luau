@@ -8,16 +8,19 @@ local input = require("../lib/input")
 local editor = require("../lib/project-editor")
 local picker = require("../lib/picker")
 local c = require("../lib/ui")
-local updates = require("../lib/updates")
 local chat_launch = require("../lib/chat-launch")
+local tern_executable = require("../lib/tern-executable")
 local workspaces = require("../lib/workspaces")
 
 local PAGE = 150 -- rendered list rows; Tern virtualizes (and unwires row actions) past 200
 local SEARCH_PAGE = 50
 local NAME_FIELD = "layer.editor.form.name"
+local RENAME_FIELD = "layer.confirm:rename.body.name"
 local SEARCH_FIELD = "main.searchbox.query"
 local NULL = (tern.json :: any).null
 local LAUNCH_CLAIM_LIFETIME = 10 -- seconds; window.luau rejects claims outside the same bound
+-- Most changes land within a few frames; a banner shown only that long makes the whole list jump.
+local BUSY_BANNER_DELAY = 500 -- milliseconds
 local launch_nonce = 0
 local cancel_flow: (any) -> ()
 
@@ -29,11 +32,6 @@ local function live(s: any): boolean
 	if not s.alive then return false end
 	if pane_alive(s.cx.pane) then return true end
 	s.alive = false
-	if s.update_unsubscribe then
-		local unsubscribe = s.update_unsubscribe
-		s.update_unsubscribe = nil
-		unsubscribe()
-	end
 	cancel_flow(s)
 	return false
 end
@@ -260,7 +258,12 @@ local function mutate(s: any, payload: any, done: ((any) -> ())?, on_err: ((stri
 	if s.busy then return end
 	local conf, p = s.confirm, s.picker
 	local verb = if payload.op == "delete" then "Deleting…" elseif payload.op == "project-remove" then "Removing…" elseif payload.op == "source-ignore" then "Ignoring…" elseif payload.op == "source-unignore" then "Unignoring…" elseif payload.assignment then "Moving…" elseif payload.archived == false then "Restoring…" else "Saving…"
-	s.busy = true; s.busy_label = verb
+	s.busy = true; s.busy_label = verb; s.busy_shown = false
+	local busy = {}
+	s.busy_token = busy
+	tern.timer(BUSY_BANNER_DELAY, function()
+		if live(s) and s.busy and s.busy_token == busy then s.busy_shown = true; s.cx:render() end
+	end)
 	if conf then conf.error = nil end
 	if p then p.message = nil; p.busy_label = verb end
 	request(s, payload, function(data)
@@ -417,6 +420,7 @@ local function open_chat(s: any, cwd: string, command: string, resuming: boolean
 		local key = "launch:" .. nonce
 		local ok, err = pcall(tern.kv.set, key, {
 			pane = s.cx.pane, cwd = cwd, command = command, placement = placement, resuming = resuming, created = created,
+			executable = if placement == "window" then tern_executable() else nil,
 		})
 		if not ok then s.error = "Cannot authorize chat launch: " .. tostring(err); s.cx:render(); return end
 		local claim: any = {key = key}
@@ -428,7 +432,7 @@ local function open_chat(s: any, cwd: string, command: string, resuming: boolean
 		if not opened then clear_launch_claim(s); s.error = "Cannot open chat launch: " .. tostring(failure); s.cx:render() end
 	end
 	if placement == "window" then open_in_window()
-	else chat_launch.open(s.cx.pane, cwd, command, placement, resuming, function() return live(s) end, open_in_window) end
+	else chat_launch.open(s.cx.pane, cwd, command, placement, resuming, function() return live(s) end, open_in_window, s.follow_pane) end
 end
 local function resume(s: any, chat: any)
 	local r = chat.resume
@@ -475,6 +479,7 @@ local function fetch_preview(s: any)
 		if s.preview == p and p.seq == seq and p.want == chat.uid then
 			local ok = err == nil and type(data) == "table" and type(data.turns) == "table"
 			p.agent = chat.agent
+			p.forked_from = chat.forked_from
 			p.title = if ok and type(data.title) == "string" and data.title ~= "" then data.title else preview_title(chat.title)
 			p.data = if ok then data else nil
 			p.error = if ok then nil else (err or "The backend returned no transcript.")
@@ -511,6 +516,7 @@ local function clear_preview(s: any)
 	p.data = nil
 	p.error = nil
 	p.agent = nil
+	p.forked_from = nil
 	p.title = preview_title(nil)
 	p.hint = "No chat selected."
 end
@@ -553,6 +559,7 @@ local function open_editor(s: any, p: any?)
 	s.editor = editor.new(p)
 	s.editor.origin_mode = s.mode
 	local draft = s.editor
+	draft.origin_mode = s.mode
 	if not p and s.ctx_cwd ~= "" then
 		request(s, {op = "folders", path = s.ctx_cwd, cwd = s.ctx_cwd, offset = 0, limit = 1}, function(data)
 			if s.editor == draft and #draft.folders == 0 then editor.add_folder(draft, data.path) end
@@ -1006,7 +1013,7 @@ local function menu_entries(s: any, key: string): {string}
 	local row = s.rows[key]
 	if not row then return {} end
 	if row.kind == "session" then
-		local ids = {"resume", "copy-resume-command", "copy-chat-id", "-", if row.ref.pinned then "unpin" else "pin", "move-to-project…", if row.ref.archived then "restore" else "archive", "-", if s.mode == "search" then "search-options" else "panel-options", "-", "delete-permanently…"}
+		local ids = {"resume", "copy-resume-command", "copy-chat-id", "-", "rename…", if row.ref.pinned then "unpin" else "pin", if row.ref.project_pinned then "unpin-from-project" else "pin-in-project", "move-to-project…", if row.ref.archived then "restore" else "archive", "-", if s.mode == "search" then "search-options" else "panel-options", "-", "delete-permanently…"}
 		if previewable(row.ref) then table.insert(ids, 2, "preview") end
 		return ids
 	elseif row.kind == "project" then
@@ -1030,8 +1037,11 @@ local MENU_META: {[string]: any} = {
 	["preview"] = {label = "Preview", icon = "eye"},
 	["copy-resume-command"] = {label = "Copy resume command", icon = "copy", hint = {"ctrl", "y"}},
 	["copy-chat-id"] = {label = "Copy chat ID", icon = "hash"},
+	["rename…"] = {label = "Rename…", icon = "tag", hint = {"f2"}},
 	["pin"] = {label = "Pin", icon = "pin"},
 	["unpin"] = {label = "Unpin", icon = "pin"},
+	["pin-in-project"] = {label = "Pin in project", icon = "pin"},
+	["unpin-from-project"] = {label = "Unpin from project", icon = "pin"},
 	["move-to-project…"] = {label = "Move to project…", icon = "folder-go"},
 	["archive"] = {label = "Archive", icon = "inbox"},
 	["restore"] = {label = "Restore", icon = "undo"},
@@ -1139,6 +1149,25 @@ local function confirm_delete(s: any, chat: any)
 		conf.body = {header(), c.banner("preview-error", "error", "warn", fmt.error(err))}
 	end)
 end
+-- The name lives in Projects only; a blank name brings back the harness's own title.
+-- The reset sits under the original name it brings back, so the footer keeps only Cancel and Rename.
+local function open_rename(s: any, chat: any)
+	cancel_flow(s)
+	local buttons = {{id = "cancel", label = "Cancel"}, {id = "rename-save", label = "Rename", variant = "primary"}}
+	if chat.original_title then table.insert(buttons, 1, {id = "rename-reset", label = "Use original name", inline = true}) end
+	s.confirm = {kind = "rename", title = "Rename chat", body = {}, buttons = buttons, focus = #buttons, chat = chat, field = tf.new(chat.title or ""), selected_all = true}
+	s.cx:render(); s.cx:frame({{"focus", RENAME_FIELD}})
+end
+local function rename_body(conf: any, inline: {any}): {any}
+	local chat = conf.chat
+	local tool = fmt.agent_label(chat.agent or "")
+	local body = {
+		ui.node("input", {key = "name", text = conf.field.text, cursor = tf.utf16(conf.field), anchor = if conf.selected_all then 0 else nil, placeholder = chat.original_title or "Chat name", aria = "Chat name", role = "tern-projects.field"}),
+		c.note(if chat.original_title then "Original name: " .. chat.original_title .. ". Only Projects shows the new name." else "Only Projects shows this name; " .. tool .. " keeps its own title.", "muted"),
+	}
+	if #inline > 0 then table.insert(body, ui.el("div", {key = "reset", class = "tp-row"}, inline)) end
+	return body
+end
 
 -- Row activation ---------------------------------------------------------------------------
 
@@ -1212,44 +1241,10 @@ end
 
 -- Actions ------------------------------------------------------------------------------------
 
-local SETTINGS = {"default", "new-chat-placement", "icons", "resume-placement", "archived", "ignored", "refresh", "update-auto", "update-auto-install", "update-check", "update-install", "update-copy", "shortcut-projects", "shortcut-search", "shortcut-settings", "keyboard", "keyconfig"}
-local function update_busy(snapshot: any): boolean
-	return snapshot.status == "checking" or snapshot.status == "installing"
-end
-local function confirm_update(s: any)
-	local snapshot = updates.get()
-	if snapshot.status ~= "available" or not snapshot.latest_version or snapshot.install_blocked then return end
-	cancel_flow(s)
-	s.update_confirm_seq = (s.update_confirm_seq or 0) + 1
-	local accept = "update-install-" .. tostring(s.update_confirm_seq)
-	s.confirm = {kind = "update", title = "Install latest official Projects plugin?", body = {
-		c.note("Replace installed plugin files with the official main branch as it exists when installation runs, then reload the plugin. Open Projects panes may close."),
-		c.note("Linked development checkouts are not overwritten. Use a regular plugin installation to update from here."),
-		c.note("Installed " .. snapshot.current_version .. ". Last checked version: " .. snapshot.latest_version .. "; the official version may advance before installation. Updates are never installed automatically."),
-	}, buttons = {{id = "cancel", label = "Cancel"}, {id = accept, label = "Install update", variant = "primary"}}, focus = 1,
-		version = snapshot.latest_version, accept = accept}
-end
-local function confirm_auto_install(s: any)
-	cancel_flow(s)
-	s.update_confirm_seq = (s.update_confirm_seq or 0) + 1
-	local accept = "update-auto-install-" .. tostring(s.update_confirm_seq)
-	local snapshot = updates.get()
-	local body = {
-		c.note("Installs the latest official main branch whenever a check finds a newer version, replacing plugin files and reloading the plugin (open Projects panes may close)."),
-		c.note("Linked development checkouts are never overwritten."),
-		c.note("Installation waits for permanent chat deletion."),
-		c.note("A failed automatic installation is not retried for the same version."),
-	}
-	if snapshot.status == "available" and snapshot.latest_version then
-		table.insert(body, c.note("Version " .. snapshot.latest_version .. " is available and will install now."))
-	end
-	s.confirm = {kind = "auto-install", title = "Install updates automatically?", body = body,
-		buttons = {{id = "cancel", label = "Cancel"}, {id = accept, label = "Turn on", variant = "primary"}}, focus = 1,
-		accept = accept}
-end
+local SETTINGS = {"default", "new-chat-placement", "icons", "resume-placement", "archived", "ignored", "refresh", "shortcut-projects", "shortcut-git", "shortcut-search", "shortcut-settings", "keyboard", "keyconfig"}
 local function hide_busy(s: any)
 	cancel_flow(s)
-	s.editor = nil; s.archived_picker = nil
+	s.editor = nil; s.archived_picker = nil; s.busy_shown = true
 	toast(s, "info", s.busy_label or "Change in progress", "Hidden, not cancelled. You'll be notified when it finishes.")
 end
 local function picker_action(s: any, act: string?)
@@ -1336,39 +1331,12 @@ local function confirm_action(s: any, id: string)
 	if not conf then return end
 	for _, b in conf.buttons do if b.id == id and b.disabled then return end end
 	if id == "cancel" then
-		if s.busy and conf.kind ~= "update" and conf.kind ~= "auto-install" then hide_busy(s); return end
+		if s.busy then hide_busy(s); return end
 		cancel_flow(s)
 		if s.archived_picker then s.picker = s.archived_picker; s.archived_picker = nil end
 		return
 	end
-	if s.busy and conf.kind ~= "update" and conf.kind ~= "auto-install" then return end
-	if conf.kind == "update" then
-		-- Only this dialog's affirmative action can grant consent, never a stale click.
-		if id ~= conf.accept then return end
-		local snapshot = updates.get()
-		if snapshot.status ~= "available" or snapshot.latest_version ~= conf.version or snapshot.install_blocked then
-			conf.error = "The available update changed. Cancel and review the latest version before installing."
-			conf.buttons[2].disabled = true
-			conf.focus = 1
-			return
-		end
-		s.confirm = nil
-		updates.install(conf.version)
-		return
-	end
-	if conf.kind == "auto-install" then
-		if id ~= conf.accept then return end
-		local snapshot = updates.get()
-		if not snapshot.automatic or update_busy(snapshot) then
-			conf.error = if not snapshot.automatic then "Requires automatic checks." else "Update check or installation is in progress."
-			conf.buttons[2].disabled = true
-			conf.focus = 1
-			return
-		end
-		s.confirm = nil
-		updates.set_auto_install(true)
-		return
-	end
+	if s.busy then return end
 	if id == "edit-launch-project" then
 		local pid = conf.data.project_id
 		for _, p in s.projects do if tostring(p.id) == pid then open_editor(s, p); return end end
@@ -1407,6 +1375,19 @@ local function confirm_action(s: any, id: string)
 	elseif id == "archive-instead" then
 		local chat = conf.chat
 		if chat then mutate(s, {op = "chat-update", uid = chat.uid, archived = true}, function() s.confirm = nil; toast(s, "success", "Archived", "Restore it from Settings → Archived chats.") end) end
+	elseif id == "rename-save" or id == "rename-reset" then
+		local chat = conf.chat
+		-- Spaces collapse as the backend stores them, so an unchanged name is recognized.
+		local title = if id == "rename-reset" then "" else (string.gsub(string.match(conf.field.text, "^%s*(.-)%s*$") or "", "%s+", " "))
+		-- Nothing to change: the same name, or no name on a chat that never had one.
+		if id == "rename-save" and (title == chat.title or (title == "" and not chat.original_title)) then cancel_flow(s); return end
+		mutate(s, {op = "chat-rename", uid = chat.uid, title = title}, function(data)
+			if s.confirm == conf then s.confirm = nil end
+			local named = if type(data) == "table" and type(data.title) == "string" then data.title else nil
+			-- Fetch again: a transcript answer already in flight still carries the old title.
+			if s.preview and s.preview.want == chat.uid then s.preview.title = named or chat.original_title or chat.title; load_preview(s, chat) end
+			toast(s, "success", if named then "Renamed" else "Original name restored", named)
+		end)
 	end
 end
 local function chat_action(s: any, act: string, chat: any)
@@ -1414,8 +1395,12 @@ local function chat_action(s: any, act: string, chat: any)
 	elseif act == "preview" then toggle_preview(s, chat)
 	elseif act == "copy-resume-command" then copy(s, chat.resume and chat.resume.command or "", "resume command")
 	elseif act == "copy-chat-id" then copy(s, chat.id or chat.uid, "chat ID")
+	elseif act == "rename…" then open_rename(s, chat)
 	elseif act == "pin" or act == "unpin" then
 		mutate(s, {op = "chat-update", uid = chat.uid, pinned = act == "pin"}, function() toast(s, "success", if act == "pin" then "Pinned" else "Unpinned") end)
+	elseif act == "pin-in-project" or act == "unpin-from-project" then
+		local on = act == "pin-in-project"
+		mutate(s, {op = "chat-update", uid = chat.uid, project_pinned = on}, function() toast(s, "success", if on then "Pinned in project" else "Unpinned from project") end)
 	elseif act == "archive" or act == "restore" then
 		mutate(s, {op = "chat-update", uid = chat.uid, archived = act == "archive"}, function()
 			if act == "archive" then toast(s, "success", "Archived", "Restore it from Settings → Archived chats.") else toast(s, "success", "Restored") end
@@ -1437,6 +1422,24 @@ local function row_action(s: any, act: string, key: string)
 	elseif act == "ignore-source-folder…" and s.view == "discovered" and (p.root or "") ~= "" then confirm_ignore(s, p)
 	elseif act == "remove-project…" then confirm_remove(s, p) end
 end
+local function git_target_cwd(s: any): string
+	if s.mode == "workspaces" then
+		local ws_path = workspaces.selected_path(s)
+		if type(ws_path) == "string" and ws_path ~= "" then return ws_path end
+	end
+	if type(s.ctx_cwd) == "string" and s.ctx_cwd ~= "" then return s.ctx_cwd end
+	local row = s.rows[s.sel or ""]
+	if row and row.parent then row = s.rows[row.parent] end
+	if row and row.kind == "project" and row.ref then
+		local p = row.ref
+		if type(p.root) == "string" and p.root ~= "" then return p.root end
+		if type(p.folders) == "table" and type(p.folders[1]) == "string" and p.folders[1] ~= "" then return p.folders[1] end
+	end
+	if row and row.kind == "session" and row.ref and type(row.ref.cwd) == "string" and row.ref.cwd ~= "" then
+		return row.ref.cwd
+	end
+	return ""
+end
 action = function(s: any, act: string, value: string?)
 	if act == "dismiss-error" then s.error = nil; return end
 	if act == "preview-close" then close_preview(s); return end
@@ -1446,43 +1449,17 @@ action = function(s: any, act: string, value: string?)
 		toast(s, "info", "New chat cancelled")
 		return
 	end
+	if act == "open-git" then
+		s.cx:open("tern-projects://git?cwd=" .. fmt.pct(git_target_cwd(s)))
+		return
+	end
 	if act == "keyboard" or act == "keyconfig" then
 		s.settings_focus = act
 		s.cx:open("tern-projects://" .. act .. "?")
 		return
-	elseif act == "shortcut-copy" and (value == "projects" or value == "search" or value == "settings") then
+	elseif act == "shortcut-copy" and (value == "projects" or value == "git" or value == "search" or value == "settings") then
 		s.settings_focus = "shortcut-" .. value
 		copy(s, "plugin.tern-projects." .. value, "shortcut action ID")
-		return
-	end
-	-- Plugin updates do not depend on the Rust backend or its mutation state.
-	if act == "update-review" then
-		change_mode(s, "settings"); s.settings_focus = "update-install"; return
-	elseif act == "update-copy" then
-		s.settings_focus = "update-copy"
-		copy(s, updates.get().command, "update command")
-		return
-	elseif act == "update-auto-install" and (value == "off" or (value == nil and updates.get().auto_install)) then
-		s.settings_focus = "update-auto-install"
-		updates.set_auto_install(false)
-		return
-	elseif act == "update-check" or act == "update-auto" or act == "update-auto-install" or act == "update-install" then
-		local snapshot = updates.get()
-		if update_busy(snapshot) then return end
-		if act == "update-check" then s.settings_focus = "update-check"; updates.check()
-		elseif act == "update-install" then s.settings_focus = "update-install"; confirm_update(s)
-		elseif act == "update-auto" then
-			s.settings_focus = "update-auto"
-			if value == nil or value == "on" or value == "off" then
-				updates.set_automatic(if value == nil then not snapshot.automatic else value == "on")
-			end
-		elseif act == "update-auto-install" then
-			s.settings_focus = "update-auto-install"
-			if not snapshot.automatic then return end
-			if (value == "on" or value == nil) and not snapshot.auto_install then
-				confirm_auto_install(s)
-			end
-		end
 		return
 	end
 	if s.busy then return end
@@ -1541,7 +1518,7 @@ action = function(s: any, act: string, value: string?)
 		end
 	elseif act == "archived" then s.settings_focus = "archived"; archived_picker(s)
 	elseif act == "ignored" then s.settings_focus = "ignored"; ignored_picker(s)
-	elseif act == "resume" or act == "preview" or act == "copy-resume-command" or act == "copy-chat-id" then
+	elseif act == "resume" or act == "preview" or act == "copy-resume-command" or act == "copy-chat-id" or act == "rename…" then
 		-- Native menus name the clicked row; the dock and shortcuts act on the selection.
 		local key = if value then fmt.unpct(value) else (s.sel or "")
 		-- A preview follows the selection, so previewing a clicked row selects it.
@@ -1590,16 +1567,13 @@ local function settings_key(s: any, k: Key): boolean
 	end
 	local f = s.settings_focus
 	if f == "icons" and (name == "left" or name == "right") then action(s, "icon-style", if name == "left" then "color" else "monochrome"); return true end
-	if f == "update-auto" and (name == "left" or name == "right") then action(s, "update-auto", if name == "left" then "on" else "off"); return true end
-	if f == "update-auto-install" and (name == "left" or name == "right") then action(s, "update-auto-install", if name == "left" then "on" else "off"); return true end
 	if (name == "enter" or name == "space") and f then
 		if f == "default" then action(s, "default-picker", nil)
-		elseif PLACEMENT_KEYS[f] then action(s, f, nil)
 		elseif f == "icons" then action(s, "icon-style", nil)
 		elseif f == "archived" then action(s, "archived", nil)
 		elseif f == "ignored" then action(s, "ignored", nil)
 		elseif f == "refresh" then refresh(s)
-		elseif f == "update-auto" or f == "update-auto-install" or f == "update-check" or f == "update-install" or f == "update-copy" or f == "keyboard" or f == "keyconfig" then action(s, f, nil)
+		elseif PLACEMENT_KEYS[f] or f == "keyboard" or f == "keyconfig" then action(s, f, nil)
 		elseif string.sub(f, 1, 9) == "shortcut-" then action(s, "shortcut-copy", string.sub(f, 10)) end
 		return true
 	end
@@ -1620,6 +1594,18 @@ end
 local function confirm_key(s: any, k: Key): boolean
 	local conf = s.confirm
 	local n = #conf.buttons
+	if conf.field then
+		-- Text keys edit the name; Tab picks the button Enter presses.
+		if k.name == "escape" then confirm_action(s, "cancel")
+		elseif k.name == "enter" then confirm_action(s, conf.buttons[conf.focus].id)
+		elseif k.name == "tab" then conf.focus = (conf.focus - 1 + (if k.shift then -1 else 1)) % n + 1
+		else
+			local handled, all = input.key(conf.field, conf.selected_all, k, tern.runtime.os)
+			conf.selected_all = all
+			return handled
+		end
+		return true
+	end
 	if k.name == "escape" then confirm_action(s, "cancel")
 	elseif k.name == "tab" or k.name == "left" or k.name == "right" then
 		local dir = if k.name == "left" or (k.name == "tab" and k.shift) then -1 else 1
@@ -1703,6 +1689,11 @@ local function search_bar(s: any): {any}
 		ui.el("div", {key = "search-controls", class = "tp-bar"}, controls),
 	}
 end
+-- Where a fork came from: its source's name and start, or only that it is a fork when the source is not indexed.
+local function fork_note(f: any): string
+	if type(f.title) ~= "string" or f.title == "" then return "Forked chat" end
+	return "Forked from " .. f.title .. (if type(f.created_ms) == "number" then " · " .. fmt.age(f.created_ms) else "")
+end
 -- Recents scope: This folder (default; chats started where Search's Worktree scope looks) or All chats.
 local function recent_filter_seg(s: any): any
 	return c.seg({
@@ -1742,8 +1733,14 @@ local function list_view(s: any): any
 				props.icon = fmt.agent_icon(r.agent or "")
 				props.tone = fmt.agent_tone(r.agent, s.settings.icon_style)
 				props.label = r.title or r.uid
-				props.value = if r.pinned then {ui.span("\u{f08d} ", "icon"), ui.span(fmt.age(r.updated_ms or 0), "muted")} else fmt.age(r.updated_ms or 0)
-				props.title = fmt.agent_label(r.agent or "") .. " · " .. fmt.path(r.cwd or "") .. (if r.pinned then " · Pinned" else "")
+				-- A project pin leads only its project or folder card and This folder, so it is marked only there.
+				local grouped = r.project_pinned and (child or (key == "recent:" .. r.uid and s.recent_filter == "folder"))
+				local marks = {}
+				if r.forked_from then table.insert(marks, ui.span("\u{f126} ", "icon")) end
+				if r.pinned or grouped then table.insert(marks, ui.span("\u{f08d} ", "icon")) end
+				local age = fmt.age(r.updated_ms or 0)
+				if #marks > 0 then table.insert(marks, ui.span(age, "muted")); props.value = marks else props.value = age end
+				props.title = fmt.agent_label(r.agent or "") .. " · " .. fmt.path(r.cwd or "") .. (if r.pinned then " · Pinned" else "") .. (if grouped then " · Pinned in project" else "") .. (if r.forked_from then " · " .. fork_note(r.forked_from) else "")
 				local snippet = s.mode == "search" and s.query.text ~= "" and type(r.snippet) == "string" and r.snippet ~= ""
 				if snippet then
 					props.detail = fmt.snippet_spans(r.snippet, r.title)
@@ -1818,52 +1815,6 @@ local function setting_row(key: string, focused: boolean, label: string, desc: s
 		ui.el("div", {class = "tp-set-c"}, {control}),
 	})
 end
-local function updates_view(s: any): any
-	local snapshot = s.update_snapshot
-	local f, busy = s.settings_focus, update_busy(snapshot)
-	local labels = {
-		idle = "Not checked yet", checking = "Checking for updates…", current = "Up to date",
-		available = "Update available", installing = "Installing update…", updated = "Update installed", error = "Update failed",
-	}
-	local descriptions = {
-		idle = "Check the official GitHub main branch for a newer version.",
-		checking = "Contacting the official GitHub repository.",
-		current = "The installed version is current.",
-		available = "Review and confirm before replacing installed plugin files.",
-		installing = "Replacing installed files and reloading the plugin. Please wait.",
-		updated = "The new plugin version is installed.",
-		error = "Check again, or copy the update command to run in your terminal.",
-	}
-	local automatic = if snapshot.automatic then "on" else "off"
-	local rows = {
-		setting_row("update-version", false, "Installed version", "Projects plugin on this machine.", c.note(snapshot.current_version)),
-		setting_row("update-latest", false, "Latest version", if snapshot.checked_at then "Checked " .. fmt.ago(snapshot.checked_at * 1000) else "No completed check yet.",
-			c.note(snapshot.latest_version or "Not checked")),
-		setting_row("update-auto", f == "update-auto", "Automatic checks", "At startup and every 6 hours.",
-			if busy then c.button(if snapshot.automatic then "On" else "Off", nil, {size = "sm", disabled = true, focused = f == "update-auto"})
-			else c.seg({{id = "on", label = "On"}, {id = "off", label = "Off"}}, automatic, "update-auto", {size = "sm", focused = if f == "update-auto" then automatic else nil})),
-		setting_row("update-auto-install", f == "update-auto-install", "Automatic installation",
-			if not snapshot.automatic then "Requires automatic checks." else "Install new official versions without review. Off by default.",
-			if not snapshot.auto_install and (busy or not snapshot.automatic) then c.button("Off", nil, {size = "sm", disabled = true, focused = f == "update-auto-install"})
-			else c.seg({{id = "on", label = "On"}, {id = "off", label = "Off"}}, if snapshot.auto_install then "on" else "off", "update-auto-install", {size = "sm", focused = if f == "update-auto-install" then (if snapshot.auto_install then "on" else "off") else nil})),
-		setting_row("update-check", f == "update-check", labels[snapshot.status], descriptions[snapshot.status],
-			c.button(if snapshot.status == "checking" then "Checking…" else "Check now", "update-check", {size = "sm", disabled = busy, focused = f == "update-check"})),
-	}
-	if snapshot.message then
-		-- An available update only carries an error banner after a failed automatic installation.
-		local failed = snapshot.status == "error" or (snapshot.status == "available" and string.find(snapshot.message, "^Automatic installation failed") ~= nil)
-		table.insert(rows, c.banner("update-message", if failed then "error" else "info", if failed then "warn" else nil, snapshot.message))
-	end
-	table.insert(rows, setting_row("update-install", f == "update-install", "Install update",
-		if snapshot.install_blocked then "Wait for permanent chat deletion to finish."
-		elseif snapshot.status == "available" then "Review the latest official plugin (last checked " .. snapshot.latest_version .. ")."
-		elseif snapshot.status == "installing" then "Installation is in progress."
-		else "Check for an available update first.",
-		c.button(if snapshot.status == "installing" then "Installing…" else "Review…", "update-install", {size = "sm", variant = "primary", disabled = snapshot.status ~= "available" or snapshot.install_blocked, focused = f == "update-install"})))
-	table.insert(rows, setting_row("update-copy", f == "update-copy", "Terminal update", "Copy the manual reinstall command. Linked dev checkouts are not overwritten.",
-		c.button("Copy command", "update-copy", {size = "sm", icon = "copy", focused = f == "update-copy", title = snapshot.command})))
-	return ui.el("div", {key = "updates", class = "tp-card"}, rows)
-end
 local function shortcut_keys(chords: {string}?): any
 	if not chords then return c.note("Loading…") end
 	if #chords == 0 then return c.note("Not bound") end
@@ -1886,7 +1837,7 @@ local function settings_view(s: any): any
 	local archived = s.archived_total
 	local mod = if tern.runtime.os == "macos" then "cmd" else "ctrl"
 	local global_keys = {}
-	for _, sc in {{"projects", "Open Projects"}, {"search", "Search everywhere"}, {"settings", "Projects Settings"}} do
+	for _, sc in {{"projects", "Open Projects"}, {"git", "Open GitGraph"}, {"search", "Search everywhere"}, {"settings", "Projects Settings"}} do
 		table.insert(global_keys, ui.el("div", {key = sc[1], class = "tp-kbd-row"}, {
 			ui.el("span", {text = sc[2]}),
 			ui.el("div", {class = "tp-shortcut-controls"}, {
@@ -1943,7 +1894,9 @@ local function settings_view(s: any): any
 				c.button(if s.indexing then "Refreshing…" else "Refresh", "refresh", {size = "sm", icon = "redo", disabled = s.indexing, focused = f == "refresh"})),
 		}),
 		ui.el("div", {class = "tp-sec-t", text = "Plugin updates"}),
-		updates_view(s),
+		ui.el("div", {class = "tp-card"}, {
+			setting_row("fork-updates", false, "Managed externally", "This fork does not check for or install upstream updates. Update it through the source you installed it from.", nil),
+		}),
 		ui.el("div", {class = "tp-sec-t", text = "Global shortcuts"}),
 		ui.el("div", {class = "tp-card tp-keys"}, global_keys),
 		ui.el("div", {class = "tp-card"}, {
@@ -1971,6 +1924,7 @@ local function dock_view(s: any): any?
 		if r.pinned then table.insert(heading, ui.el("span", {class = "tp-pin", title = "Pinned", aria = "Pinned"}, {ui.node("icon", {name = "pin"})})) end
 		table.insert(kids, ui.el("div", {class = "tp-dock-h"}, heading))
 		table.insert(kids, ui.node("text", {text = meta, truncate = "end", role = "tern-projects.dock-meta"}))
+		if r.forked_from then table.insert(kids, ui.node("text", {text = "\u{f126} " .. fork_note(r.forked_from), truncate = "end", title = fork_note(r.forked_from), role = "tern-projects.dock-fork"})) end
 		local where = {ui.node("text", {text = display_path(r.cwd or "", math.max(18, (s.cols or 44) - 12)), truncate = "start", grow = 1, title = r.cwd, role = "tern-projects.dock-path"})}
 		if type(r.branch) == "string" and r.branch ~= "" then table.insert(where, ui.node("text", {text = "⎇ " .. r.branch, title = r.branch, truncate = "end", role = "tern-projects.dock-branch"})) end
 		table.insert(kids, ui.el("div", {class = "tp-dock-where"}, where))
@@ -2008,18 +1962,18 @@ local function dock_view(s: any): any?
 end
 local function confirm_view(s: any): any
 	local conf = s.confirm
-	local busy = s.busy and conf.kind ~= "update" and conf.kind ~= "auto-install"
-	local buttons = {}
+	local busy = s.busy
+	-- Cancel at the footer's far left, the actions at its right; inline buttons stay in the body.
+	local cancel, actions, inline = {}, {}, {}
 	for i, b in conf.buttons do
-		if i == 2 then table.insert(buttons, c.grow()) end
-		table.insert(buttons, c.button(if busy then (if b.id == "cancel" then "Hide" else s.busy_label or "Working…") else b.label, "confirm=" .. b.id, {key = b.id, variant = if b.id == "cancel" then "ghost" else b.variant, focused = conf.focus == i, disabled = b.disabled or (busy and b.id ~= "cancel")}))
+		table.insert(if b.inline then inline elseif b.id == "cancel" then cancel else actions, c.button(if busy then (if b.id == "cancel" then "Hide" else s.busy_label or "Working…") else b.label, "confirm=" .. b.id, {key = b.id, variant = if b.id == "cancel" then "ghost" else b.variant, size = if b.inline then "sm" else nil, focused = conf.focus == i, disabled = b.disabled or (busy and b.id ~= "cancel")}))
 	end
-	local body = table.clone(conf.body)
+	local body = if conf.field then rename_body(conf, inline) else table.clone(conf.body)
 	if busy then table.insert(body, ui.el("div", {class = "tp-loading"}, {ui.node("spinner", {style = "ring"}), ui.el("span", {text = (s.busy_label or "Working…") .. " You can hide this dialog; the change will continue."})})) end
 	if conf.error then table.insert(body, c.banner("op-error", "error", "warn", conf.error)) end
 	return ui.node("overlay", {key = "confirm:" .. conf.kind, modal = true, size = "sm", head = conf.title, role = "tern-projects.dialog"}, {
 		ui.el("div", {key = "body", class = "tp-form"}, body),
-		c.footer(buttons),
+		c.footer(actions, cancel),
 	})
 end
 local function menu_view(s: any): any
@@ -2058,6 +2012,7 @@ local function preview_view(s: any): any
 	else
 		local label = if type(data.label) == "string" then data.label else "Agent"
 		table.insert(kids, ui.el("div", {key = "meta", class = "tp-chat-meta", text = label .. " · " .. fmt.path(tostring(data.cwd or ""))}))
+		if p.forked_from then table.insert(kids, ui.el("div", {key = "fork", class = "tp-chat-meta", text = fork_note(p.forked_from)})) end
 		local hidden = tonumber(data.hidden) or 0
 		if hidden > 0 then
 			table.insert(kids, ui.el("div", {key = "hidden", class = "tp-chat-meta", text = string.format("%d earlier message%s omitted", hidden, if hidden == 1 then "" else "s")}))
@@ -2087,15 +2042,19 @@ local function layer_view(s: any): any?
 	local kids: {any} = {}
 	-- Workspaces hides the drawer like Settings: its own dialogs keep the layer.
 	if s.preview and s.mode ~= "settings" and s.mode ~= "workspaces" then table.insert(kids, preview_view(s)) end
+	if s.mode == "workspaces" then
+		local layer = workspaces.layer(s)
+		if layer then table.insert(kids, layer) end
+	end
 	if s.confirm then table.insert(kids, confirm_view(s)) elseif s.menu then table.insert(kids, menu_view(s)) end
-	if #kids > 0 then return ui.col(kids) end
-	if s.mode == "workspaces" then return workspaces.layer(s) end
-	return nil
+	return if #kids > 0 then ui.col(kids) else nil
 end
 
 -- Block --------------------------------------------------------------------------------------------
 
 local panel: BlockDef<any> = {
+	-- Native editing: a click places the caret and a drag selects in the panel's text fields.
+	features = {"edit"},
 	init = function(cx, args, saved)
 		-- A reopened pane keeps the folder it was retargeted to, and the last Recents scope.
 		local carried_cwd = if type(saved) == "table" and type(saved.ctx_cwd) == "string" then saved.ctx_cwd else nil
@@ -2110,7 +2069,7 @@ local panel: BlockDef<any> = {
 			state.launch_target = {cwd = cwd, label = fmt.basename(cwd), folders = 1}
 			start_launch(state, choose == true)
 		end, function(state: any, source: string)
-			open_editor(state, {name = fmt.basename(source), folders = {source}})
+			open_editor(state, {name = fmt.basename(fmt.path(source)), folders = {source}})
 		end, function(state: any)
 			change_mode(state, "projects")
 		end)
@@ -2122,24 +2081,8 @@ local panel: BlockDef<any> = {
 			if type(saved.query) == "string" then tf.set(s.query, saved.query) end
 		end
 		if s.mode == "workspaces" and not s.workspaces.available then s.mode = "projects" end
-		pcall(tern.fs.write, tern.plugin.data .. "/panel-cols", tostring(cx.cols))
-		s.update_snapshot = updates.get()
-		s.update_unsubscribe = updates.subscribe(function()
-			if not live(s) then return end
-			s.update_snapshot = updates.get()
-			local conf, snapshot = s.confirm, s.update_snapshot
-			if conf and conf.kind == "update" and (snapshot.status ~= "available" or snapshot.latest_version ~= conf.version or snapshot.install_blocked) then
-				conf.buttons[2].disabled = true
-				conf.focus = 1
-				conf.error = "The available update changed. Cancel and review the latest version before installing."
-			end
-			if conf and conf.kind == "auto-install" and (not snapshot.automatic or update_busy(snapshot)) then
-				conf.buttons[2].disabled = true
-				conf.focus = 1
-				conf.error = if not snapshot.automatic then "Requires automatic checks." else "Update check or installation is in progress."
-			end
-			s.cx:render()
-		end)
+		-- Only a newly opened panel reports its first width, for window.luau to size it; a restored one keeps its own.
+		s.report_width = saved == nil
 		rebuild(s)
 		if s.mode == "settings" then watch_shortcuts(s) end
 		refresh(s)
@@ -2150,17 +2093,20 @@ local panel: BlockDef<any> = {
 		return s
 	end,
 	save = function(s) return {mode = s.mode, view = s.view, query = s.query.text, scope = s.scope, sort = s.sort, recents = s.recent_filter, ctx_cwd = s.ctx_cwd} end,
-	-- Width-dependent layout (row previews, icon-only controls) must follow pane resizes.
-	resize = function(s, cols, _rows, _cx) s.cols = cols end,
+	-- Width-dependent layout (row previews, icon-only controls) must follow pane resizes. `cx.cols` before the
+	-- first report is only a placeholder.
+	resize = function(s, cols, _rows, cx)
+		if s.report_width then
+			s.report_width = false
+			pcall(tern.kv.set, "panel-cols:" .. tostring(cx.pane), cols)
+		end
+		s.cols = cols
+	end,
 	title = function(s) return if s.mode == "projects" then "Projects" elseif s.mode == "search" then "Projects · Search" elseif s.mode == "workspaces" then "Projects · Workspaces" else "Projects · Settings" end,
 	view = function(s, cx)
 		-- `cx.cols` is a placeholder until the pane reports a resize; only trust reported widths.
 		local cols = s.cols or 44
 		local children: {any} = {nav_view(s, cols < 48)}
-		local snapshot = s.update_snapshot
-		if s.mode ~= "settings" and snapshot.status == "available" then
-			table.insert(children, c.banner("update-available", "info", nil, "Projects " .. snapshot.latest_version .. " is available.", {c.button("Review", "update-review", {size = "xs"})}))
-		end
 		local building = cli.status()
 		if building then
 			table.insert(children, c.banner("building", "info", nil, building .. " This runs once after installing or updating and can take a few minutes.", nil, true))
@@ -2174,7 +2120,7 @@ local panel: BlockDef<any> = {
 			table.insert(buttons, c.icon_button("x", "dismiss-error", "Dismiss", {variant = "ghost", size = "xs"}))
 			table.insert(children, c.banner("error", "error", "warn", fmt.error(s.error), buttons))
 		end
-		if s.busy and not s.editor and not s.picker and not s.confirm then table.insert(children, c.banner("busy", "info", nil, (s.busy_label or "Working…") .. " The change is continuing.", nil, true)) end
+		if s.busy and s.busy_shown and not s.editor and not s.picker and not s.confirm then table.insert(children, c.banner("busy", "info", nil, (s.busy_label or "Working…") .. " The change is continuing.", nil, true)) end
 		if s.mode == "settings" then
 			table.insert(children, settings_view(s))
 		elseif s.mode == "workspaces" then
@@ -2196,7 +2142,7 @@ local panel: BlockDef<any> = {
 	end,
 	key = function(s, k, _cx)
 		if k.name == "escape" and s.launch_pending then action(s, "cancel-launch", nil); return true end
-		if s.busy and not (s.confirm and (s.confirm.kind == "update" or s.confirm.kind == "auto-install")) then
+		if s.busy then
 			if k.name == "escape" then
 				-- Once the busy dialog is hidden, Esc closes the drawer that is still on screen.
 				if s.preview and not (s.confirm or s.picker or s.editor or s.menu) then close_preview(s) else hide_busy(s) end
@@ -2244,6 +2190,7 @@ local panel: BlockDef<any> = {
 		end
 		if s.mode == "settings" then return settings_key(s, k) end
 		if name == "f10" and k.shift then open_menu(s, nil); return true end
+		if name == "f2" then action(s, "rename…", nil); return true end
 		if name == "up" or name == "down" then nav(s, if name == "up" then -1 else 1); return true end
 		if name == "page_up" or name == "page_down" then for _ = 1, 10 do nav(s, if name == "page_up" then -1 else 1); if s.loading then break end end; return true end
 		if name == "enter" then activate(s, s.sel); return true end
@@ -2275,6 +2222,10 @@ local panel: BlockDef<any> = {
 	end,
 	event = function(s, ev, cx)
 		local id, name = ev.id or "", ev.ev
+		if name == "action" and ev.act == "follow-pane" then
+			s.follow_pane = tonumber(ev.value)
+			return
+		end
 		if name == "action" and ev.act == "follow-cwd" then
 			if follow_cwd(s, ev.value) then cx:render() end
 			return
@@ -2303,6 +2254,7 @@ local panel: BlockDef<any> = {
 				if name == "focus" then s.editor.focus = "name" end
 				if s.editor.focus ~= "name" then return end
 				field = s.editor.name
+			elseif s.confirm and s.confirm.field and id == RENAME_FIELD then field = s.confirm.field
 			elseif not s.editor and not s.picker and not s.confirm and not s.menu and s.mode == "search" and id == SEARCH_FIELD then field = s.query end
 			if not field then return end
 			if name == "focus" then cx:frame({{"focus", id}})
@@ -2312,6 +2264,7 @@ local panel: BlockDef<any> = {
 					if field == s.query then
 						s.query_all = false
 						if before ~= field.text then search_changed(s) end
+					elseif s.confirm and field == s.confirm.field then s.confirm.selected_all = false
 					else s.editor.selected_all = false; s.editor.name_touched = true end
 				end
 			end
@@ -2368,6 +2321,9 @@ local panel: BlockDef<any> = {
 local handle_key, handle_event = panel.key, panel.event
 panel.key = function(s, k, cx)
 	local handled = handle_key(s, k, cx)
+	local copy, paste = input.take_clipboard()
+	if copy then cx:copy(copy) end
+	if paste then cx:open("tern-projects://paste?") end
 	follow_preview(s)
 	return handled
 end

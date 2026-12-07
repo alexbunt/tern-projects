@@ -22,6 +22,8 @@ pub struct Parsed {
     pub last_assistant: String,
     pub body: String,
     pub resume: Resume,
+    /// The harness id of the chat this one was forked from, when the harness records it.
+    pub forked_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,6 +78,25 @@ pub struct SessionJson {
     pub pinned: bool,
     pub archived: bool,
     pub assignment: Assignment,
+    pub project_pinned: bool,
+    /// When it was pinned in its project or folder; orders those pins, newest first.
+    #[serde(skip)]
+    pub project_pinned_ms: Option<i64>,
+    /// The harness's own title when the chat has a name in Projects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<ForkedFrom>,
+}
+
+/// The chat a fork came from; `title` and `created_ms` are absent when it is not indexed.
+#[derive(Debug, Serialize)]
+pub struct ForkedFrom {
+    pub uid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, Serialize)]

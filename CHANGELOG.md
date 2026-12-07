@@ -4,6 +4,12 @@ All notable changes to `tern-projects` will be documented in this file.
 
 ## [Unreleased]
 
+- Dock native GitGraph below Projects. The sidebar opens at 56 columns, closes when alone, and restores when its terminal is unparked.
+- Pin chats within projects and folders, rename chats without changing transcripts, and see detected chat forks.
+- Fold Workspaces groups and clean up unchanged checkouts. Closed agent entries no longer linger; active and waiting states remain distinct.
+- Improve text-field caret placement and clipboard shortcuts, and avoid flashing the busy banner for quick changes.
+- Remove in-app checks and installation of official releases. Update this fork through its installation source.
+
 ## [0.2.17] — 2026-12-02
 
 ### Added
@@ -84,7 +90,7 @@ All notable changes to `tern-projects` will be documented in this file.
 
 ### Fixed
 - **In-app installer discovery**: resolve the Tern executable from the host's PATH or standard user-local CLI and macOS application locations before starting the approved installation. Updates no longer depend on the GUI host finding a bare `tern` command. Installation consent, deletion exclusion, disk verification, and the single-attempt policy are unchanged.
-- Older installations that cannot launch the installer can bootstrap this fix with the README's manual update command from a terminal.
+- Older upstream installations that cannot launch the installer can use upstream's manual update instructions.
 
 ## [0.2.5] — 2026-11-03
 

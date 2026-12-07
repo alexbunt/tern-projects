@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the Projects Recents This folder/All scope without a model or network."""
+"""Exercise the Projects Recents This folder/All scope and chat changes without a model or network."""
 import argparse
 from pathlib import Path
 import shutil
@@ -25,6 +25,7 @@ local function node(kind, props, children)
     return {kind = kind, props = props or {}, children = children or {}}
 end
 local kv = {}
+local timers = {}
 tern = {
     ui = {node = node, el = node, col = function(children) return node("col", nil, children) end, span = function(text) return node("span", {text = text}) end},
     json = {array = function(value) return value end, null = false, decode = function(value) return value end},
@@ -34,14 +35,14 @@ tern = {
     runtime = {os = "linux"},
     getenv = function() return nil end,
     now = function() return 1 end,
-    timer = function(_, _) return {cancel = function() end} end,
+    timer = function(ms, fn) table.insert(timers, {ms = ms, fn = fn}); return {cancel = function() end} end,
     kv = {get = function(key) return kv[key] end, set = function(key, value) kv[key] = value end},
 }
 local global_recent = {{uid = "all-1", title = "All one"}, {uid = "all-2", title = "All two"}}
 local scoped_recent = {{uid = "repo-1", title = "Repo one"}}
 local projects, snapshot_error = {}, nil
 local calls, pending = {}, {}
-local modules = {picker = {}, resume = {}, updates = {get = function() return {} end, subscribe = function() return function() end end}}
+local modules = {picker = {}, resume = {}, ["tern-executable"] = function() return "tern" end}
 modules.cli = {
     status = function() return nil end,
     run = function(_, _, cb) if cb then cb({}) end end,
@@ -58,6 +59,8 @@ local function answer(job)
     if p.op == "snapshot" then
         if snapshot_error then job.cb(nil, snapshot_error); return end
         job.cb({projects = projects, settings = {}, pinned = {}, recent = if p.recent_cwd then table.clone(scoped_recent) else table.clone(global_recent)}, nil)
+    elseif p.op == "chat-rename" then
+        job.cb({ok = true, title = if p.title ~= "" then p.title else nil}, nil)
     else
         job.cb({}, nil)
     end
@@ -74,9 +77,9 @@ local function flush()
         settle()
     end
 end
-local opened, runs = {}, {}
+local opened, runs, copied = {}, {}, {}
 modules.cli.run = function(args, _, cb) table.insert(runs, args); if cb then cb({}) end end
-local cx = {pane = 1, render = function() end, frame = function() end, toast = function() end, open = function(_, url) table.insert(opened, url) end, copy = function() end}
+local cx = {pane = 1, render = function() end, frame = function() end, toast = function() end, open = function(_, url) table.insert(opened, url) end, copy = function(_, text) table.insert(copied, text) end}
 local function action(s, act, value)
     panel.event(s, {ev = "action", act = act, value = value}, cx)
 end
@@ -233,7 +236,83 @@ check(retargeted.offset == 0 and runs[#runs][5] == "/tmp/recents/search", "Workt
 table.clear(opened)
 action(retargeted, "refresh"); flush()
 check(table.find(opened, "tern-projects://follow?") ~= nil, "Refresh asks the window for the followed folder")
-print("Recents scope: " .. tostring(assertions) .. " assertions passed (no model or network)")
+-- A chat change that lands quickly never flashes the busy banner above the list.
+local function busy_banner(s)
+    for _, child in panel.view(s, cx).main.children do
+        if child.props.key == "busy" then return true end
+    end
+    return false
+end
+local function fire(list) for _, t in list do t.fn() end end
+scoped_recent = {{uid = "keep-1", title = "Keep one"}}
+local changes = start({recents = "folder"})
+flush()
+table.clear(timers)
+action(changes, "archive", "recent:keep-1")
+check(changes.busy and not busy_banner(changes), "a change in flight does not push the list down at once")
+fire(timers)
+check(busy_banner(changes), "a change still running after the delay shows the busy banner")
+flush()
+check(not changes.busy and not busy_banner(changes), "the banner leaves once the change lands")
+table.clear(timers)
+action(changes, "pin", "recent:keep-1")
+flush()
+local earlier = table.clone(timers)
+action(changes, "unpin", "recent:keep-1")
+fire(earlier)
+check(changes.busy and not busy_banner(changes), "an earlier change's delay never shows the banner for the next change early")
+flush()
+-- F2 renames the selected chat: typing replaces the selected name, Enter saves it trimmed.
+local function key(s, k) return panel.key(s, k, cx) end
+local function renames()
+    local out = {}
+    for _, call in calls do if call.op == "chat-rename" then table.insert(out, call.uid .. "=" .. call.title) end end
+    return table.concat(out, ",")
+end
+scoped_recent = {{uid = "name-1", agent = "omp", title = "Harness title"}}
+local naming = start({recents = "folder"})
+flush()
+naming.sel = "recent:name-1"
+key(naming, {name = "f2"})
+check(naming.confirm and naming.confirm.kind == "rename" and naming.confirm.field.text == "Harness title", "F2 opens Rename with the chat's name")
+check(#naming.confirm.buttons == 2, "a chat without a name of its own offers no original-name button")
+key(naming, {name = "escape"})
+check(naming.confirm == nil and renames() == "", "Esc closes Rename without saving")
+key(naming, {name = "f2"})
+key(naming, {name = "x", text = "  New"})
+key(naming, {name = "space", text = " "})
+key(naming, {name = "n", text = "name "})
+check(naming.confirm.field.text == "  New name ", "typing replaces the selected name")
+key(naming, {name = "enter"})
+flush()
+check(renames() == "name-1=New name", "Enter saves the trimmed name")
+check(naming.confirm == nil, "the dialog closes once the name is saved")
+-- A renamed chat can go back to its harness title; an unchanged name sends nothing.
+scoped_recent = {{uid = "name-1", agent = "omp", title = "New name", original_title = "Harness title"}}
+action(naming, "reload"); flush()
+naming.sel = "recent:name-1"
+action(naming, "rename…", modules.fmt.pct("recent:name-1"))
+local reset = false
+for _, b in naming.confirm.buttons do reset = reset or b.id == "rename-reset" end
+check(reset, "a renamed chat offers Use original name")
+key(naming, {name = "enter"})
+check(naming.confirm == nil and renames() == "name-1=New name", "saving the same name sends nothing")
+key(naming, {name = "f2"})
+-- ⌃C and ⌃X take the selected name; ⌃V asks Tern to paste, which comes back as a paste key.
+table.clear(opened)
+key(naming, {name = "c", ctrl = true})
+check(copied[#copied] == "New name" and naming.confirm.field.text == "New name", "⌃C copies the selected name")
+key(naming, {name = "v", ctrl = true})
+check(table.find(opened, "tern-projects://paste?") ~= nil and naming.confirm.field.text == "New name", "⌃V asks Tern to paste")
+key(naming, {name = "paste", text = "Pasted"})
+check(naming.confirm.field.text == "Pasted", "the paste replaces the selected name")
+key(naming, {name = "a", ctrl = true})
+key(naming, {name = "x", ctrl = true})
+check(copied[#copied] == "Pasted" and naming.confirm.field.text == "", "⌃X cuts the selected name")
+action(naming, "confirm", "rename-reset")
+flush()
+check(renames() == "name-1=New name,name-1=", "Use original name clears the name")
+print("Recents scope and chat changes: " .. tostring(assertions) .. " assertions passed (no model or network)")
 '''
     names = ("textfield", "fmt", "input", "ui", "project-editor", "picker", "resume", "chat-launch", "workspaces", "panel")
     modules = []

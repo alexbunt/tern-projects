@@ -87,6 +87,8 @@ python3 scripts/check-luau.py
 python3 scripts/test_chat_launch.py
 python3 scripts/test_recents.py
 python3 scripts/test_follow_cwd.py
+python3 scripts/test_lone_panel.py
+python3 scripts/test_git_dock.py
 python3 scripts/test-workspaces.py
 python3 scripts/test-workspace-agents.py
 actionlint

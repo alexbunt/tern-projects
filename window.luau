@@ -7,14 +7,16 @@ end
 
 local fmt = require("./lib/fmt")
 local resume = require("./lib/resume")
-local updates = require("./lib/updates")
-require("./lib/workspace-agents").start()
 local unpct = fmt.unpct
+require("./lib/workspace-agents").start()
 local follow = require("./lib/follow-cwd")
-follow.start()
-
+local lone_panel = require("./lib/lone-panel")
+local git_dock = require("./lib/git-dock")
 local KIND = "tern-projects.panel"
-local WIDTH = 44
+local WIDTH = 56
+-- The window's width in cells, from the last side panel's reported width: it turns WIDTH into the share a new
+-- panel opens at, so the panel appears at its width instead of opening at half and then shrinking.
+local WINDOW_COLS_KEY = "window-cols:v1"
 -- The side of its neighbor the last panel closed by its shortcut occupied; a new panel opens there.
 local SIDE_KEY = "panel-side:v1"
 
@@ -22,6 +24,16 @@ local LAUNCH_CLAIM_LIFETIME = 10 -- seconds; must match the panel's one-shot cla
 -- Per-pane state for toggle tracking.
 local last_mode: { [number]: string } = {}
 local prev_focus: { [number]: number } = {}
+
+git_dock.start(KIND)
+follow.start(function(cx: any, panel: number, from: any, cwd: string, reason: string)
+	local from_pane = if from then from.pane else nil
+	if reason == "cwd" or reason == "focus" then
+		git_dock.follow(cx, panel, cwd, from_pane)
+	elseif reason == "command" or reason == "agent" or reason == "refresh" then
+		git_dock.recheck(cx, panel, cwd, from_pane)
+	end
+end)
 
 -- Look a pane up through the window's pane list: cx.session:pane(id) can return nil for a live pane.
 local function find_pane(cx: SessionContext, id: number?): PaneInfo?
@@ -32,11 +44,15 @@ local function find_pane(cx: SessionContext, id: number?): PaneInfo?
 	return nil
 end
 
--- Which side of its split sibling `pane` sits on; nil when it is the tab's only tiled pane.
-local function panel_side(cx: SessionContext, tab: number, pane: number): string?
+-- Which side of its split sibling `pane` (or its stacked {pane, paired_git} column) sits on.
+local function panel_side(cx: SessionContext, tab: number, pane: number, paired_git: number?): string?
 	local layout = cx.session:layout(tab)
 	local function find(node: any, split: string?, index: number): string?
-		if node.pane == pane then
+		local is_stack = paired_git ~= nil
+			and node.split == "down"
+			and node[1] ~= nil and node[2] ~= nil
+			and ((node[1].pane == pane and node[2].pane == paired_git) or (node[1].pane == paired_git and node[2].pane == pane))
+		if node.pane == pane or is_stack then
 			if split == "right" then return if index == 1 then "left" else "right" end
 			if split == "down" then return if index == 1 then "up" else "down" end
 			return nil
@@ -51,6 +67,22 @@ local function panel_side(cx: SessionContext, tab: number, pane: number): string
 	end
 	return if layout then find(layout.root, nil, 0) else nil
 end
+
+-- The share of the tab's width `pane` gets through side-by-side splits; nil when it is not in `node`.
+local function width_share(node: any, pane: number): number?
+	if node.pane == pane then return 1 end
+	for i = 1, 2 do
+		local share = if node[i] then width_share(node[i], pane) else nil
+		if share then
+			if node.split ~= "right" then return share end
+			local r = node.ratio or 0.5
+			return share * (if i == 1 then r else 1 - r)
+		end
+	end
+	return nil
+end
+
+local open_panel: (cx: SessionContext, target: PaneInfo?, mode: string, opts: { focus: boolean?, open_git: boolean?, git_cwd: string?, git_dismissed: boolean?, return_focus: number? }) -> ()
 
 -- Toggle or open the projects panel in `mode` for the current tab.
 local function toggle(cx: SessionContext, mode: string)
@@ -74,9 +106,10 @@ local function toggle(cx: SessionContext, mode: string)
 		-- After a plugin reload the mode is unknown; the Projects shortcut on a focused panel still closes it,
 		-- while Search and Settings still switch it.
 		if f == panel and (last_mode[panel] or "projects") == mode then
-			-- Same key again while panel is focused: close it, remembering where it was.
-			local side = panel_side(cx, tab, panel)
+			-- Same key again while panel is focused: close the stacked sidebar together, remembering its side.
+			local side = panel_side(cx, tab, panel, git_dock.git_for(cx, panel))
 			if side then pcall(tern.kv.set, SIDE_KEY, side) end
+			git_dock.close_for_panel(cx, panel)
 			cx.layout:close(panel)
 			local pf = prev_focus[panel]
 			if pf ~= nil then
@@ -103,43 +136,111 @@ local function toggle(cx: SessionContext, mode: string)
 		if f ~= panel then
 			prev_focus[panel] = f :: number
 			follow.track(fi)
+			if new_cwd ~= "" then
+				git_dock.follow(cx, panel, new_cwd, f)
+			end
 		end
 		return
 	end
 
-	-- Create a new panel.
-	pcall(tern.fs.remove, tern.plugin.data .. "/panel-cols")
-	local new_cwd = fi ~= nil and (fi.cwd or "") or ""
+	open_panel(cx, fi, mode, { focus = true, open_git = true })
+end
+
+open_panel = function(cx: SessionContext, target: PaneInfo?, mode: string, opts: { focus: boolean?, open_git: boolean?, git_cwd: string?, git_dismissed: boolean?, return_focus: number? })
+	if target == nil or target.tab == nil then return end
+	local tab = target.tab
+	local f = target.pane
+	-- Create a new panel. A side panel opens straight at WIDTH columns as its share of the pane it splits; only
+	-- the first panel in a window, or one after the window changed width, needs one correcting move.
+	local new_cwd = target.cwd or ""
 	local ok_side, saved_side = pcall(tern.kv.get, SIDE_KEY)
 	local side: string = if ok_side and (saved_side == "right" or saved_side == "up" or saved_side == "down") then saved_side else "left"
-	local new_pane = cx.layout:split(f :: number, side :: any, { block = KIND, args = { mode, new_cwd } })
+	local layout = cx.session:layout(tab)
+	local target_share = if layout then width_share(layout.root, f) else nil
+	local ok_cols, window_cols = pcall(tern.kv.get, WINDOW_COLS_KEY)
+	local ratio: number? = nil
+	if (side == "left" or side == "right") and target_share and ok_cols and type(window_cols) == "number" then
+		-- Never more than half: a narrow pane keeps its own half instead of being squeezed.
+		ratio = math.clamp(WIDTH / (window_cols * target_share), 0.05, 0.5)
+	end
+	local new_pane = cx:new_block(KIND, { mode, new_cwd }, "beside", { target = f, dir = side :: any, ratio = ratio, focus = opts.focus })
 	if new_pane == nil then
-		-- Tern 0.9.5 cannot resolve some live pane ids passed back to split; open beside the focused pane instead.
+		-- Tern 0.9.5 cannot resolve some live pane ids passed back as a target; open beside the focused pane instead.
 		new_pane = cx:new_block(KIND, { mode, new_cwd }, "split")
 	end
 	if new_pane == nil then
-		cx:toast("error", "Projects block unavailable", "tern plugin list")
+		if opts.focus ~= false then
+			cx:toast("error", "Projects block unavailable", "tern plugin list")
+		end
 		return
 	end
 	last_mode[new_pane] = mode
-	prev_focus[new_pane] = f :: number
-	follow.track(fi)
+	prev_focus[new_pane] = f
+	follow.track(target)
+	if opts.open_git ~= false then
+		local git_cwd = if type(opts.git_cwd) == "string" and opts.git_cwd ~= "" then opts.git_cwd else new_cwd
+		git_dock.auto_open(cx, new_pane, git_cwd, f, opts.return_focus)
+	elseif opts.git_dismissed then
+		git_dock.set_dismissed(new_pane, true)
+	elseif new_cwd ~= "" then
+		git_dock.seed_cwd(new_pane, new_cwd)
+	end
 
-	-- After the block reports its width, resize the split.
-	tern.timer(400, function(cx2: SessionContext)
-		local ok, data = pcall(tern.fs.read, tern.plugin.data .. "/panel-cols")
-		if not ok then
+	-- A new panel reports its first width once (blocks/panel.luau). It teaches the window's width to the next
+	-- panel and corrects this one in a single move when its share was a guess.
+	local key = "panel-cols:" .. tostring(new_pane)
+	local tries = 0
+	local function settle(cx2: SessionContext)
+		local ok, data = pcall(tern.kv.get, key)
+		local c = if ok and type(data) == "number" and data > 0 then data else nil
+		if c == nil then
+			tries += 1
+			if tries < 40 then tern.timer(50, settle) end
 			return
 		end
-		local c = tonumber(data)
-		-- Only a side panel is narrowed, from the edge that faces its neighbor. Read where it actually
+		pcall(tern.kv.set, key, nil)
+		-- Only a side panel is sized, from the edge that faces its neighbor. Read where it actually
 		-- landed: the fallback above cannot choose a side.
-		local placed = panel_side(cx2, tab :: number, new_pane :: number)
-		if c ~= nil and c > WIDTH + 2 and (placed == "left" or placed == "right") then
-			cx2.layout:resize(new_pane :: number, if placed == "left" then "right" else "left", -(c - WIDTH))
+		local placed = panel_side(cx2, tab, new_pane :: number, git_dock.git_for(cx2, new_pane))
+		if placed ~= "left" and placed ~= "right" then return end
+		local now = cx2.session:layout(tab)
+		local share = if now then width_share(now.root, new_pane :: number) else nil
+		if share and share > 0 then pcall(tern.kv.set, WINDOW_COLS_KEY, c / share) end
+		local grow_room = ratio ~= nil and ratio < 0.5
+		if c > WIDTH + 1 or (c < WIDTH - 1 and grow_room) then
+			cx2.layout:resize(new_pane :: number, if placed == "left" then "right" else "left", WIDTH - c)
 		end
-	end)
+	end
+	tern.timer(50, settle)
 end
+
+lone_panel.start({
+	is_companion = git_dock.is_paired,
+	on_park_close = function(cx: SessionContext, panel: number, _parked_pane: number, tab: number)
+		local git_id = git_dock.git_for(cx, panel)
+		local side = panel_side(cx, tab, panel, git_id)
+		if side then pcall(tern.kv.set, SIDE_KEY, side) end
+		local saved = {
+			mode = last_mode[panel] or "projects",
+			had_git = git_id ~= nil,
+			git_root = git_dock.root_for(cx, panel),
+			git_dismissed = git_dock.is_dismissed(panel),
+		}
+		git_dock.close_for_panel(cx, panel)
+		return saved
+	end,
+	on_unpark_restore = function(cx: SessionContext, pane_info: PaneInfo, saved: any)
+		if type(saved) ~= "table" then return end
+		local mode = if type(saved.mode) == "string" and saved.mode ~= "" then saved.mode else "projects"
+		open_panel(cx, pane_info, mode, {
+			focus = false,
+			open_git = saved.had_git == true,
+			git_cwd = saved.git_root,
+			git_dismissed = saved.git_dismissed == true,
+			return_focus = pane_info.pane,
+		})
+	end,
+})
 
 -- User overrides take precedence over plugin defaults. Migrate only exact old actions.
 local function migrate_keybinds(cx: SessionContext)
@@ -164,41 +265,8 @@ local function migrate_keybinds(cx: SessionContext)
 	end
 end
 
--- The installer reloads the plugin and can close its panel. Deliver from the
--- window instead, acknowledging separately so updater preferences stay host-owned.
-local function update_toast(cx: SessionContext, remaining: number)
-	local ok, record = pcall(tern.kv.get, "plugin-updates:v1")
-	if not ok or type(record) ~= "table" then return end
-	if record.pending then
-		if remaining > 0 then
-			tern.timer(2000, function(next_cx: SessionContext)
-				update_toast(next_cx, remaining - 1)
-			end)
-		end
-		return
-	end
-	if record.failure then return end
-	local version = record.completed_version
-	if type(version) ~= "string" then return end
-	local read, acknowledged = pcall(tern.kv.get, "plugin-update-toast:v1")
-	if not read or acknowledged == version then return end
-	-- Record delivery before showing to avoid replay on subsequent reloads.
-	local saved, err = pcall(tern.kv.set, "plugin-update-toast:v1", version)
-	if not saved then
-		tern.log.error("Cannot acknowledge plugin update toast: " .. tostring(err))
-		return
-	end
-	cx:toast("success", "Updated!", "Projects " .. version)
-end
-
 tern.on("window_start", function(cx: SessionContext)
 	migrate_keybinds(cx)
-end)
-
--- Module load also runs on plugin reload; window_start may already have fired.
--- Poll only while an installation is pending, for at most 130 seconds.
-tern.timer(500, function(cx: SessionContext)
-	update_toast(cx, 65)
 end)
 
 tern.command({
@@ -230,15 +298,42 @@ tern.command({
 	run = function(cx) toggle(cx, "settings") end,
 })
 
+tern.command({
+	id = "git",
+	title = "Projects: Git",
+	icon = "branch",
+	run = function(cx)
+		local f = cx.session:focused()
+		local fi = find_pane(cx, f)
+		local tab = fi ~= nil and fi.tab or nil
+		if tab == nil then return end
+		local panel: number? = nil
+		for _, p in cx.session:panes() do
+			if p.block == KIND and p.tab == tab then
+				panel = p.pane
+				break
+			end
+		end
+		if panel ~= nil and f == panel then
+			cx.session:event(panel, { ev = "action", id = "main", act = "open-git" })
+			return
+		end
+		local cwd = if fi ~= nil and type(fi.cwd) == "string" then fi.cwd else ""
+		git_dock.toggle(cx, panel, cwd, if panel ~= nil then follow.followed(cx, panel) else f)
+	end,
+})
+
 -- Clean up tracking state when a pane closes.
 tern.on("pane_closed", function(ev: any, _cx: any)
+	-- Closed before consuming its first width report.
+	if last_mode[ev.pane] ~= nil then pcall(tern.kv.set, "panel-cols:" .. tostring(ev.pane), nil) end
 	last_mode[ev.pane] = nil
 	prev_focus[ev.pane] = nil
 end)
 
 local function publish_shortcuts(cx: SessionContext, pane: number)
 	local ok, keymap = pcall(function() return cx.actions:keys() end)
-	local bindings: {[string]: {string}} = {projects = {}, search = {}, settings = {}}
+	local bindings: {[string]: {string}} = {projects = {}, git = {}, search = {}, settings = {}}
 	if ok then
 		for chord, actions in keymap do
 			for _, id in actions do
@@ -257,17 +352,24 @@ end
 -- Host-generated commands must execute only on the originating local window.
 tern.route.link(function(link: any, cx: SessionContext)
 	local route, q = string.match(link.url, "^tern%-projects://([a-z]+)%?(.*)$")
-	if route ~= "launch" and route ~= "shortcuts" and route ~= "keyboard" and route ~= "keyconfig" then return nil end
+	if route ~= "launch" and route ~= "shortcuts" and route ~= "keyboard" and route ~= "keyconfig" and route ~= "paste" and route ~= "git" then return nil end
 	if link.pane == nil then return { handled = true } end
 	local origin = find_pane(cx, link.pane)
-	if route == "shortcuts" or route == "keyboard" or route == "keyconfig" then
+	if route == "shortcuts" or route == "keyboard" or route == "keyconfig" or route == "paste" or route == "git" then
 		if origin == nil or origin.block ~= KIND or cx.session:focused() ~= link.pane then
 			return { handled = true }
 		end
-		if route == "shortcuts" then
+		if route == "git" then
+			local cwd = unpct(string.match(q, "cwd=([^&]*)") or "")
+			if string.find(cwd, "[%z\r\n]") then cwd = "" end
+			git_dock.toggle(cx, link.pane, cwd, follow.followed(cx, link.pane))
+		elseif route == "shortcuts" then
 			publish_shortcuts(cx, link.pane)
 		elseif route == "keyconfig" then
 			cx:command("open_config")
+		elseif route == "paste" then
+			-- Tern pastes into the focused panel as a `paste` key, which its text field takes.
+			cx:action("paste")
 		else
 			cx:command("preferences")
 			cx:toast("info", "Customize Projects shortcuts", "Choose Keyboard and search for Projects.")
@@ -307,10 +409,11 @@ tern.route.link(function(link: any, cx: SessionContext)
 	end
 	if pending.resuming then cmd = resume.command(cmd, cx.settings:get("agents")) end
 	if placement == "window" then
-		-- Use the desktop window's environment, not the daemon's. Tern may keep
-		-- this process alive until the new window closes, so do not set a timeout.
+		-- Use the host-resolved CLI in the desktop environment. The window may stay open indefinitely.
+		local executable = pending.executable
+		if type(executable) ~= "string" or executable == "" then return { handled = true } end
 		local ok, err = pcall(function()
-			tern.process.run({updates.tern_executable(), "-e", cmd}, {cwd = cwd}, function(result, win)
+			tern.process.run({executable, "-e", cmd}, {cwd = cwd}, function(result, win)
 				if win and result.status ~= 0 then
 					win:toast("error", "Could not open chat window", if result.stderr ~= "" then result.stderr else "Tern exited with status " .. tostring(result.status))
 				end
@@ -321,11 +424,15 @@ tern.route.link(function(link: any, cx: SessionContext)
 	end
 	local ok, pane = pcall(function()
 		if placement == "right" or placement == "down" then
-			local target = origin.pane
-			for _, sibling in cx.session:panes() do
-				if sibling.tab == origin.tab and sibling.pane ~= origin.pane and sibling.block ~= KIND then
-					target = sibling.pane
-					break
+			local sibling_git = git_dock.git_for(cx, origin.pane)
+			local target = follow.followed(cx, origin.pane)
+			if target == nil then
+				target = origin.pane
+				for _, sibling in cx.session:panes() do
+					if sibling.tab == origin.tab and sibling.pane ~= origin.pane and sibling.block ~= KIND and sibling.pane ~= sibling_git then
+						target = sibling.pane
+						break
+					end
 				end
 			end
 			return cx.layout:split(target, placement, { cwd = cwd, command = cmd })
@@ -335,6 +442,8 @@ tern.route.link(function(link: any, cx: SessionContext)
 	if not ok or pane == nil then
 		local destination = if placement == "tab" then "tab" else "split"
 		cx:toast("error", "Could not open chat " .. destination, if ok then "Tern did not create a " .. destination .. "." else tostring(pane))
+		return { handled = true }
 	end
+	pcall(function() cx.layout:focus(pane) end)
 	return { handled = true }
 end)

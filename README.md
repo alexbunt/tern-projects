@@ -10,11 +10,7 @@ Bring order to your AI coding sessions across **OMP, Claude Code, Codex, Pi, Ope
 
 ## Quickstart
 
-Run this inside Tern:
-
-```sh
-tern plugin install github.com/thegeneralist01/tern-projects
-```
+Install this fork through your package manager or link a checkout of the fork with `tern plugin link .` from its root.
 
 **Toggle the sidebar:**
 - **macOS:** `⌘ ⌥ S`
@@ -22,9 +18,9 @@ tern plugin install github.com/thegeneralist01/tern-projects
 
 *(Or open **Projects** from the Tern command palette).*
 
-Closing the panel with its shortcut remembers its side; it reopens on that side.
+Closing the sidebar remembers its side. It closes when left alone in a tab and restores alongside its terminal when you unpark that terminal. In a Git repository, native GitGraph docks below Projects and follows the terminal's folder. Use **Projects: Git** in Tern's command palette to show or hide it.
 
-Tern fetches the plugin, and the background engine builds automatically on first load. Rust/Cargo and your platform's native C build tools are required; no manual compile step is needed.
+The background engine builds automatically on first load. Rust/Cargo and your platform's native C build tools are required; no manual compile step is needed.
 
 Cargo discovery checks absolute entries in Tern's host `PATH` first, then `$CARGO_HOME/bin` (or `~/.cargo/bin`) and common Unix installation locations, including Homebrew. The build environment includes the resolved Cargo directory so `rustc` and sibling tools remain available even when the GUI host has a limited `PATH`.
 
@@ -32,24 +28,9 @@ On macOS, install Apple developer tools (`xcode-select --install` if needed) or 
 
 ### Updates
 
-Projects checks the official GitHub repository at startup when its last check is at least 6 hours old, then every 6 hours while Tern is running. "Startup" means the Tern daemon loading the plugin (for example after a reboot, quitting Tern, or a plugin reload); opening the Projects panel does not check. Checks compare stable versions in `plugin.toml`. Disable **Automatic checks**, or use **Check now**, under **Settings → Plugin updates**.
+This fork does not check for or install official Projects releases. Update it through the package manager or fork checkout you installed it from. The official `tern plugin install … --force` command would replace an installed fork with upstream Projects.
 
-By default, installation requires manual approval: when a newer version is available, choose **Review…** and explicitly confirm **Install update**. You can also opt in to **Automatic installation** under Settings → Plugin updates (Off by default, requires Automatic checks). When enabled, newly checked official versions install without review. Enabling it while an update is available installs it immediately; re-enabling automatic checks likewise. Automatic installation makes at most one attempt per version; if an automatic installation fails, it is not retried automatically for the same version, and **Review…** remains available to retry or review manually.
-
-When installing, Tern installs the latest official `main` branch and reloads the plugin; open Projects panes may close. The version shown is the last checked version, not a pinned download.
-
-Successful in-app updates show an **Updated!** toast with the installed Projects version, including after the plugin reloads and when the Projects panel is closed. Failed or unconfirmed installations do not show a success toast.
-
-For a manual update, run:
-```sh
-tern plugin install github.com/thegeneralist01/tern-projects --force
-```
-
-**Copy command** in Plugin updates copies that same command, including when a network check or installation fails. Tern's installer replaces plugin files, not your project library or plugin data; the history index remains a rebuildable cache. Tern refuses to overwrite linked development checkouts, so update the linked checkout instead.
-
-In-app installation looks for Tern in the host's `PATH`, then standard user-local CLI and macOS application locations. If an older installation reports that it cannot start the Tern installer, run the manual command above from your terminal once to get the corrected updater.
-
-The in-app installer refuses to run while permanent chat deletion is active, and deletion cannot start during installation. Wait for deletion to finish before running the manual command too.
+Your project library is stored separately from the plugin files. Wait for any permanent chat deletions to finish before updating.
 
 ---
 
@@ -62,7 +43,8 @@ If you use multiple AI coding agents, your sessions are scattered across hidden 
 - 🔍 **Instant Full-Text Search** — FTS5-powered search across all your past sessions. Filter by **Worktree**, **Repository**, or **All history** with live keyword highlighting.
 - 🚀 **Fresh Chat Launching** — Press `⌘N` (`Ctrl+N`) to launch a new chat in your preferred CLI (`omp`, `claude`, `codex`, `pi`, `opencode`, or `cursor`).
 - **New chat placement** — Under **Projects Settings → New chats → Open new chats in**, choose **New tab** (default), **Split right**, **Split down**, or **New window** (local desktop only).
-- 📌 **Global Pins & Recents** — Keep critical threads pinned to the top of your sidebar. Recents keeps your 15 most recent chats one click away; by default it shows **This folder** — chats started in the panel's folder (the same matching as Search's Worktree scope) — and **All** switches to every folder. The choice is remembered.
+- 📌 **Global and Project Pins & Recents** — Pin a chat globally to keep it in **Pinned**, or pin it inside its project or folder to keep it at the top there. Recents shows your 15 most recent chats, scoped to **This folder** by default (like Search's Worktree scope). Folder pins lead that list; **All** shows chats across folders in recency order. The scope choice is remembered.
+- **Chat Names and Forks** — Use **Rename…** from a chat's actions to give it a searchable name in Projects without changing its transcript. Detected forks are marked in lists and show their source chat when available.
 - 📂 **Follows Your Terminal** — The panel's folder (used by **New chat**, Recents' **This folder** and Search's **Worktree** / **Repository**) follows the terminal or agent you last focused in the same tab, like Tern's Files pane: `cd` there, or click another terminal, and the panel updates without reopening. Open dialogs and the current page stay; **Refresh** reads the folder again.
 - 👁️ **Read-only Chat Preview** — Select an OMP or Claude Code chat and choose **Preview** (or press `Space` in Projects) to read it in a drawer inside the panel without starting the agent: your messages on the right, the agent's on the left, tool calls condensed to one line, the newest part of long chats. The drawer follows your selection; `Esc`, `Space` or its close button closes it.
 - **Resume placement** — Under **Projects Settings → Chats → Resume chats**, choose **New tab** (default), **Split right**, **Split down**, or **New window** (local desktop only). This choice is independent of New chat placement. Both choices are remembered across plugin updates. Chats that use an external app still open there.
@@ -79,6 +61,8 @@ For chats already hidden by a folder change made before this fix, find them in *
 Install [OVNFS](https://github.com/stencil-hq/ovnfs) to add a **Workspaces** tab for disposable checkouts, grouped by your Projects folders. The tab is hidden when OVNFS is not installed; after installing it, press **Refresh** (`Ctrl+R`) without reopening the panel. Discovery checks `PATH`, `~/.local/bin`, and Windows `%LOCALAPPDATA%\Programs\ovnfs`.
 
 Create or fork workspaces, inspect source changes and unreturned commits, preview applying changes, save commits as a new branch, and remove checkouts. Unassigned workspaces offer **Add as project**. Git subfolder projects explicitly capture the whole repository. **New chat** uses your default harness or the same harness picker as Projects, starting in the checkout.
+
+Fold projects, source groups, and workspace trees to focus the list. **Clean up** offers to remove workspaces in a group with no source changes, no unreturned commits, and no live agent. Review the list before confirming; every removal is revalidated.
 
 OVNFS is never started automatically: a stopped daemon offers **Start**, and errors show their reason. Workspaces polls only while its view is visible; agent status comes from Tern's native agent model, not a specific harness. Applying or removing is blocked while agents are working or waiting for input; removal also requires closing live agent panes. Preview and removal confirmations are revalidated, and operations are never replayed after a plugin reload. Removal also deletes ignored, cached, and oversized files that are not counted as source changes.
 

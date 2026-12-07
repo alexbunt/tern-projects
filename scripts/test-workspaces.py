@@ -43,12 +43,10 @@ tern = {
 local projects, checkouts, pending, calls, pid = {}, {}, {}, {}, 10
 local roots = {["/tmp/ws-test/repo/app"] = "/tmp/ws-test/repo"}
 local root_failures, snapshot_error, roots_error = {}, nil, nil
+local clean_names, remove_failures, unreturned = {}, {}, {}
 local agent_panel, agent_snapshots = nil, {}
 local active_workspace, peak_workspace = 0, 0
-local modules = {
-    picker = {},
-    updates = {get = function() return {status = "idle", current_version = "0.2.14", command = ""} end, subscribe = function() return function() end end},
-}
+local modules = {picker = {}, ["tern-executable"] = function() return "tern" end}
 modules.cli = {
     status = function() return nil end,
     run = function(_, _, cb) cb({}) end,
@@ -66,9 +64,9 @@ local function require(path)
     return assert(modules[name], "unknown fixture dependency: " .. path)
 end
 __MODULES__
-modules["chat-launch"].open = function(pane, cwd, command, placement, resuming, live, _fallback)
+modules["chat-launch"].open = function(pane, cwd, command, _placement, resuming, live, _fallback)
     check(live(), "workspace launch retains the panel liveness boundary")
-    table.insert(launched, {pane = pane, cwd = cwd, command = command, placement = placement, resuming = resuming})
+    table.insert(launched, {pane = pane, cwd = cwd, command = command, resuming = resuming})
 end
 local panel, workspaces, fmt, tf = modules.panel, modules.workspaces, modules.fmt, modules.textfield
 local function settle(index)
@@ -96,7 +94,7 @@ local function settle(index)
         elseif r.action == "roots" then
             err = roots_error
             for _, path in r.paths do data[path] = if root_failures[path] then {error = root_failures[path]} else {source = roots[path] or path} end
-        elseif r.action == "details" then data = {changes = {"one.txt"}, commits = {count = 2, titles = {"one", "two"}, head = "fixture-head"}, token = "detail-token"}
+        elseif r.action == "details" then data = if clean_names[r.name] then {changes = {}, commits = {count = unreturned[r.name] or 0, titles = {}, head = "fixture-head"}, token = "clean-" .. r.name} else {changes = {"one.txt"}, commits = {count = 2, titles = {"one", "two"}, head = "fixture-head"}, token = "detail-token"}
         elseif r.action == "preview" then data = {source = "/tmp/ws-test/other", applied = {}, merged = {}, conflicts = {}, details = {}, token = "preview-token"}
         elseif r.action == "authorize" then
             for _, c in checkouts do if c.name == r.name then data = table.clone(c) end end
@@ -105,6 +103,7 @@ local function settle(index)
         elseif r.action == "save-before-remove" then data = {token = "saved-token"}
         elseif r.action == "resolve" then
             for _, path in r.paths do data[path] = if string.find(path, "missing", 1, true) then false else path end
+        elseif r.action == "remove" and remove_failures[r.name] then err = remove_failures[r.name]
         elseif r.action ~= "apply" and r.action ~= "remove" and r.action ~= "fork" then error("unexpected operation: " .. r.action) end
     end
     job.cb(data, err)
@@ -149,9 +148,18 @@ local function all_nodes(nodes, out)
     return out
 end
 local function view(s) return all_nodes(workspaces.view(s)) end
+-- Labels, details and values are plain strings or span lists.
+local function text_of(value)
+    if type(value) == "string" then return value end
+    if type(value) ~= "table" then return "" end
+    if value.props and value.props.text then return value.props.text end
+    local out = {}
+    for _, part in value do table.insert(out, text_of(part)) end
+    return table.concat(out)
+end
 local function has_text(nodes, text)
     for _, n in nodes do
-        if n.props.text == text or n.props.label == text then return true end
+        if n.props.text == text or text_of(n.props.label) == text or text_of(n.props.value) == text then return true end
     end
     return false
 end
@@ -276,18 +284,25 @@ workspaces.refresh(s); flush()
 local nodes = view(s)
 check(has_text(nodes, "Not in a project"), "zero projects still shows existing checkouts")
 check(not has_text(nodes, "Add a project to see its workspaces"), "existing checkouts suppress the misleading empty state")
+check(#s.workspaces.order == 3 and s.workspaces.rows["source:/tmp/ws-test/repo"].kind == "toggle", "Not in a project sources start folded to one row each")
+local folded = nil
+for _, n in nodes do if n.props.key == "source:/tmp/ws-test/repo" then folded = n end end
+check(folded and text_of(folded.props.value) == "2" and text_of(folded.props.detail) == "4 commits to save", "a folded source counts its workspaces and their unsaved commits")
+for _, source in {"/tmp/ws-test/repo", "/tmp/ws-test/other", "/tmp/ws-test/missing"} do workspace_action(s, "toggle", "source:" .. source) end
+check(store["workspace-folds:v1"]["source:/tmp/ws-test/repo"] == true, "a group's open state is remembered for the next panel")
+nodes = view(s)
 local add_buttons, checkout_rows = 0, {}
 for _, n in nodes do
     if n.props.actions and n.props.actions.click and string.find(n.props.actions.click, "ws=add-project:", 1, true) then add_buttons += 1 end
     if n.kind == "item" and string.sub(n.props.key, 1, 9) == "checkout:" then checkout_rows[n.props.key] = n end
 end
 check(add_buttons == 3, "one Add as project button per source, including an unresolved source")
-check(#s.workspaces.order == 8, "every checkout and Add as project action has a navigable row")
+check(#s.workspaces.order == 11, "every group, checkout and Add as project action has a navigable row")
 check(detail_calls() == 5, "unassigned checkout details are fetched on first load")
 check(peak_workspace == 3, "detail requests use the existing three-process cap")
-check(string.find(checkout_rows["checkout:unassigned:/tmp/ws-test/repo:child"].props.label, string.rep("\u{00a0}", 4), 1, true) == 1, "fork lineage is retained")
+check(checkout_rows["checkout:unassigned:/tmp/ws-test/repo:child"].props.role == "tern-projects.ws-row-2", "fork lineage is retained")
 check(checkout_rows["checkout:unassigned:/tmp/ws-test/other:orphan"] ~= nil, "missing parents do not hide checkouts")
-check(string.find(checkout_rows["checkout:unassigned:/tmp/ws-test/repo:parent"].props.detail, "1 source changes · 2 commits not brought back", 1, true) ~= nil, "unassigned rows show source and commit counts")
+check(text_of(checkout_rows["checkout:unassigned:/tmp/ws-test/repo:parent"].props.detail) == "2 commits to save · 1 changed", "unassigned rows show unsaved commits first, then source changes")
 workspaces.refresh(s); flush()
 check(detail_calls() == 5, "unchanged unassigned details stay cached")
 checkouts[1].touched = "2026-11-12T01:00:00Z"
@@ -334,11 +349,25 @@ projects = {{id = "git-subfolder", name = "App", folders = {"/tmp/ws-test/repo/a
 workspaces.library_changed(s); flush()
 s.workspaces.locations["/mount/other/sub"] = "/mount/other/sub"
 s.workspaces.agents = {{pane = 99, cwd = "/mount/other/sub", state = "waiting_input", live = true, title = "mock"}}
-check(has_text(view(s), "\u{00a0}\u{00a0}\u{00a0}\u{00a0}Waiting for you"), "agents also render under unassigned checkouts")
-for state, label in {working = "Working", idle = "Idle", done = "Done", failed = "Failed"} do
+check(has_text(view(s), "Waiting for you") and has_text(view(s), "mock"), "agents also render under unassigned checkouts, named by their title")
+for state, label in {working = "Working", idle = "Idle", done = "Done", failed = "Failed", exited = "Exited"} do
     s.workspaces.agents[1].state = state
-    check(has_text(view(s), string.rep("\u{00a0}", 4) .. label), "agent state labels are English-only")
+    check(has_text(view(s), label), "agent state labels are English-only")
 end
+s.workspaces.agents[1].state = "done"; s.workspaces.agents[1].closed = true
+check(has_text(view(s), "Done · closed"), "a closed pane's unseen result says its tab is closed")
+s.workspaces.agents[1].closed = nil
+-- A workspace holding an agent folds on click like a folder; its actions stay on right-click.
+s.workspaces.agents[1].state = "waiting_input"
+local folding_key, folded_agent = "checkout:unassigned:/tmp/ws-test/other:other", "agent:unassigned:/tmp/ws-test/other:99"
+workspace_action(s, "fold", "other")
+local folding_row = nil
+for _, n in view(s) do if n.props.key == folding_key then folding_row = n end end
+check(s.workspaces.rows[folded_agent] == nil and folding_row.props.role == "tern-projects.ws-row-1-folded", "clicking a workspace holding an agent folds it")
+check(string.find(text_of(folding_row.props.detail), "1 waiting", 1, true) == 1, "a folded workspace leads with its waiting agent")
+check(table.find(folding_row.props.actions.menu, "show-changes") ~= nil and folding_row.props.actions.click == "ws=fold:other", "a folding workspace keeps its actions on right-click")
+workspace_action(s, "fold", "other"); view(s)
+check(s.workspaces.rows[folded_agent] ~= nil and store["workspace-folds:v1"]["workspace:other"] == true, "a second click unfolds it and is remembered")
 s.workspaces.agents[1].state = "waiting_input"
 workspace_action(s, "preview", "other")
 check(s.workspaces.dialog == nil and s.workspaces.error ~= nil, "unassigned apply keeps the live-agent guard")
@@ -346,11 +375,11 @@ workspace_action(s, "remove", "other")
 check(s.workspaces.dialog == nil, "unassigned removal keeps the live-agent guard")
 s.workspaces.locations = {}
 s.workspaces.agents[1].cwd = "/mount/other/missing-subfolder"
-check(has_text(view(s), string.rep("\u{00a0}", 4) .. "Waiting for you"), "unresolved checkout descendants remain grouped")
+check(has_text(view(s), "Waiting for you"), "unresolved checkout descendants remain grouped")
 workspace_action(s, "remove", "other")
 check(s.workspaces.dialog == nil, "deleted agent subfolders still block removal")
 s.workspaces.agents[1].cwd = "/mount/other-sibling/missing"
-check(not has_text(view(s), string.rep("\u{00a0}", 4) .. "Waiting for you"), "unrelated unresolved cwds are not grouped")
+check(not has_text(view(s), "Waiting for you"), "unrelated unresolved cwds are not grouped")
 s.workspaces.agents = {}
 workspace_action(s, "changes", "other"); flush()
 check(has_text(all_nodes({workspaces.layer(s)}), "Source changes"), "source-change dialog labels are English-only")
@@ -360,27 +389,32 @@ local preview = all_nodes({workspaces.layer(s)})
 for _, label in {"Applied + merged", "Conflict markers", "Left untouched"} do
     check(has_text(preview, label), "apply preview group labels are English-only")
 end
-check(not s.workspaces.dialog.buttons[2].disabled, "Apply remains enabled when Git history is readable")
 workspace_action(s, "cancel")
-workspace_action(s, "preview", "other")
-for _, job in pending do if job.payload and job.payload.op == "workspaces" and job.payload.request.action == "preview" then
-    local cb = job.cb
-    job.cb = function(data, err)
-        data.error = "Cannot count commits: fixture Git history unavailable"
-        data.details.error = data.error
-        cb(data, err)
-    end
-end end
-flush()
-preview = all_nodes({workspaces.layer(s)})
-check(has_text(preview, "Cannot count commits: fixture Git history unavailable"), "the Apply preview surfaces its Git history error")
-local disabled_apply = nil
-for _, n in preview do if n.kind == "button" and n.props.key == "apply" then disabled_apply = n end end
-check(disabled_apply and disabled_apply.props.attrs["aria-disabled"] == "true" and disabled_apply.props.actions == nil, "Apply to source is rendered disabled without a click action on Git error")
-local before_disabled_apply = #calls
-s.workspaces.dialog.focus = 2
-workspaces.key(s, {name = "enter"})
-check(#calls == before_disabled_apply and not s.workspaces.busy, "Enter cannot activate Apply when Git history is unreadable")
+-- Groups and workspaces fold from the keyboard; Left climbs a fork to its workspace, then to its group.
+view(s)
+local app = "project:git-subfolder"
+local parent_key, child_key = "checkout:git-subfolder:/tmp/ws-test/repo/app:parent", "checkout:git-subfolder:/tmp/ws-test/repo/app:child"
+s.workspaces.selected = child_key
+check(workspaces.key(s, {name = "left"}) and s.workspaces.selected == parent_key, "Left on a fork selects its workspace")
+check(workspaces.key(s, {name = "left"}) and store["workspace-folds:v1"]["workspace:parent"] == false, "Left folds a workspace holding forks")
+view(s)
+check(s.workspaces.rows[child_key] == nil and s.workspaces.rows[parent_key].fold == "workspace:parent", "a folded workspace hides its forks")
+check(workspaces.key(s, {name = "right"}) and store["workspace-folds:v1"]["workspace:parent"] == true, "Right unfolds the workspace")
+workspaces.key(s, {name = "left"}); view(s)
+check(workspaces.key(s, {name = "left"}) and s.workspaces.selected == app, "Left on a folded workspace selects its group")
+workspaces.key(s, {name = "left"}); view(s)
+check(s.workspaces.rows[parent_key] == nil and s.workspaces.rows["checkout:unassigned:/tmp/ws-test/repo:parent"] == nil, "a folded project hides its workspaces without releasing them")
+workspaces.key(s, {name = "right"}); view(s)
+check(s.workspaces.rows[parent_key] ~= nil, "Right unfolds the selected group")
+workspace_action(s, "fold", "parent"); view(s)
+check(s.workspaces.rows[child_key] ~= nil, "a click unfolds the workspace again")
+-- Right-click runs the same actions as the row menu.
+local other_key = "checkout:unassigned:/tmp/ws-test/other:other"
+local other_row = nil
+for _, n in view(s) do if n.props.key == other_key then other_row = n end end
+check(other_row and table.find(other_row.props.actions.menu, "show-changes") and not table.find(other_row.props.actions.menu, "save-commits-as-branch…"), "right-click lists row actions, branch saving only for Git")
+panel.event(s, {ev = "action", id = "main.workspace." .. other_key, act = "show-changes"}, cx); flush()
+check(s.workspaces.dialog and s.workspaces.dialog.kind == "changes", "a right-click action opens the same dialog")
 workspace_action(s, "cancel")
 -- A routine panel timer/library reload retains both drafts and confirmations.
 workspace_action(s, "branch", "other")
@@ -459,6 +493,48 @@ check(count_action("save-before-remove") == save_before + 1, "save-then-remove c
 check(count_action("remove") == remove_before and not s.workspaces.busy, "save-then-remove checks a second final snapshot before removal")
 workspace_action(s, "cancel")
 s.workspaces.agents = {}
+-- Clean up removes a group's unchanged workspaces through Remove's own guards and reports what it skipped.
+clean_names = {orphan = true, other = true}
+-- Upstream counts all unreturned commits, including those not on the checked-out branch.
+unreturned = {orphan = 1}
+checkouts[3].touched = "2026-11-20T00:00:00Z"; checkouts[4].touched = "2026-11-13T00:00:00Z"
+workspaces.refresh(s); flush(); nodes = view(s)
+local held_row = nil
+for _, n in nodes do if n.props.key == "checkout:unassigned:/tmp/ws-test/other:orphan" then held_row = n end end
+check(held_row and text_of(held_row.props.detail) == "1 commit to save" and has_text(nodes, "Clean up 1 unchanged workspace"), "unreturned commits block cleanup")
+unreturned = {}
+remove_failures = {other = "workspace changed; refresh"}
+checkouts[4].touched = "2026-11-13T01:00:00Z"
+workspaces.refresh(s); flush(); nodes = view(s)
+check(table.find(s.workspaces.order, "checkout:unassigned:/tmp/ws-test/other:other") < table.find(s.workspaces.order, "checkout:unassigned:/tmp/ws-test/other:orphan"), "workspaces list newest first")
+local clean_row = nil
+for _, n in nodes do if n.props.key == "checkout:unassigned:/tmp/ws-test/other:orphan" then clean_row = n end end
+check(clean_row and text_of(clean_row.props.label) == "orphan" and text_of(clean_row.props.detail) == "No changes", "an unchanged workspace says so")
+check(s.workspaces.rows["synthetic:source:/tmp/ws-test/other:cleanup"] ~= nil and has_text(nodes, "Clean up 2 unchanged workspaces"), "a group with unchanged workspaces offers Clean up")
+check(s.workspaces.rows["synthetic:project:git-subfolder:cleanup"] == nil, "groups with only changed workspaces offer none")
+local removes = count_action("remove")
+workspace_action(s, "cleanup", "source:/tmp/ws-test/other")
+check(s.workspaces.dialog.kind == "cleanup" and #s.workspaces.dialog.items == 2, "Clean up confirms the exact workspaces first")
+workspace_action(s, "dialog", "cleanup"); flush()
+check(count_action("remove") == removes + 2, "each unchanged workspace gets its own Remove")
+local expected = {}
+for _, p in calls do if p.op == "workspaces" and p.request.action == "remove" then expected[p.request.name] = p.request.expected end end
+check(expected.orphan == "clean-orphan" and expected.other == "clean-other", "each removal is bound to the details it was shown with")
+local result = all_nodes({workspaces.layer(s)})
+check(s.workspaces.dialog.kind == "result" and has_text(result, "Removed") and has_text(result, "orphan") and has_text(result, "other · Workspace changed; refresh"), "a refused removal is reported and the rest still run")
+workspace_action(s, "cancel")
+-- Leaving Workspaces stops Clean up: nothing after the confirmed view is removed.
+remove_failures = {}
+checkouts[3].touched = "2026-11-20T02:00:00Z"; checkouts[4].touched = "2026-11-13T02:00:00Z"
+workspaces.refresh(s); flush(); view(s)
+removes = count_action("remove")
+workspace_action(s, "cleanup", "source:/tmp/ws-test/other")
+workspace_action(s, "dialog", "cleanup")
+workspaces.leave(s); workspaces.enter(s); flush()
+check(count_action("remove") == removes and not s.workspaces.busy and s.workspaces.dialog == nil, "leaving Workspaces stops Clean up before its next removal")
+clean_names, remove_failures = {}, {}
+checkouts[3].touched = "2026-11-21T00:00:00Z"; checkouts[4].touched = "2026-11-14T00:00:00Z"
+workspaces.refresh(s); flush()
 projects = {}
 workspaces.library_changed(s); flush()
 view(s)
@@ -506,7 +582,7 @@ for index = before_harnesses + 1, #calls do
     if calls[index].op == "harnesses" then surveys += 1 end
 end
 check(plan and plan.harness == "codex" and plan.cwd == "/mount/other" and not plan.project_id and surveys == 0, "installed default launches directly in the checkout")
-check(launched[#launched].cwd == "/mount/other" and launched[#launched].pane == 1 and launched[#launched].placement == "tab" and not launched[#launched].resuming, "workspace launch uses the default tab in the origin session")
+check(launched[#launched].cwd == "/mount/other" and launched[#launched].pane == 1 and not launched[#launched].resuming, "workspace launch reaches the normal origin-targeted fresh-chat boundary")
 settings.default_harness = nil
 workspace_action(s, "open", "other")
 check(s.picker and s.picker.kind == "harness" and s.picker.subtitle_backup == "Start in other", "no default opens the standard picker and retains the checkout subtitle while checking tools")

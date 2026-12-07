@@ -25,6 +25,8 @@ python3 scripts/check-luau.py                          # Requires luau-compile 0
 python3 scripts/test_chat_launch.py                    # Requires Luau CLI 0.745
 python3 scripts/test_recents.py                        # Requires Luau CLI 0.745; Recents scope, no model
 python3 scripts/test_follow_cwd.py                     # Requires Luau CLI 0.745; panel folder follows the tab's terminal, no window
+python3 scripts/test_lone_panel.py                    # Close an orphaned sidebar and restore it after unpark
+python3 scripts/test_git_dock.py                      # Native GitGraph pairing, cwd changes, park/unpark
 python3 scripts/test-workspaces.py                     # Optional tab, launch, dialogs and mutation guards
 python3 scripts/test-workspace-agents.py               # Lazy native Tern agent tracking
 actionlint                                           # Requires actionlint 1.7.12
@@ -44,13 +46,12 @@ tern plugin reload                                   # Reload plugin in running 
 
 | Area | Responsibility |
 | --- | --- |
-| `host.luau` | Host process: start update checks, register the panel, manage shared state. |
+| `host.luau` | Host process: register the panel and build the backend. |
 | `window.luau` | Window process: shortcuts, native settings, toggles, and the `tern-projects://launch` and `tern-projects://follow` routes. |
 | `blocks/panel.luau`, `styles.css` | Projects, optional Workspaces, Search, and Settings UI. |
-| `lib/backend.luau`, `lib/cli.luau` | Cargo builds, binary cache, request queue, CLI JSON, deletion/update coordination. |
-| `lib/updates.luau` | Host-only update checks, consent-gated installation, recovery. |
+| `lib/backend.luau`, `lib/cli.luau` | Cargo builds, binary cache, request queue and CLI JSON. |
 | `lib/chat-launch.luau`, `lib/resume.luau` | Origin-targeted host tab/split launches and ACP resume command selection. |
-| `lib/follow-cwd.luau` | Window-only: per-tab last focused terminal/agent, pushes its folder to the tab's panels; `follow?` route for Refresh. |
+| `lib/follow-cwd.luau`, `lib/lone-panel.luau`, `lib/git-dock.luau` | Window-only: track the tab's terminal folder and sidebar/GitGraph lifecycle. |
 | `lib/workspaces.luau`, `lib/workspace-agents.luau`, `indexer/src/workspaces.rs` | Optional OVNFS view, lazy window agent bridge, guarded checkout operations. |
 | `lib/input.luau`, `lib/textfield.luau` | Shortcuts, UTF-16 native edits, UTF-8 text fields. |
 | `lib/ui.luau`, `lib/picker.luau`, `lib/project-editor.luau`, `lib/fmt.luau` | Shared widgets, selection sheets, project drafts/directory browser, formatting. |
@@ -97,12 +98,7 @@ For a new harness, follow [docs/adding-a-harness.md](docs/adding-a-harness.md) r
 
 ## Plugin updates
 
-- Start `lib/updates.luau` before the Rust backend. Automatic checks compare the official `main/plugin.toml` stable numeric version at most every 6 hours (`CHECK_INTERVAL`). Keep preferences, attempt/cache timestamps, and pending-install recovery in Tern KV, separate from the library/index.
-- Installation requires explicit version-bound UI approval or opt-in automatic installation (off by default and dependent on automatic checks). Invoke only the resolved Tern executable with fixed `plugin install github.com/thegeneralist01/tern-projects --force` arguments, never shell commands from remote metadata. The installer fetches latest official `main`, not a pinned version; success requires disk confirmation of at least the last checked version.
-- Discover the installer through absolute host `PATH` entries, user-local Unix CLI/macOS application locations, then native executable lookup. Discovery/spawn failures clear pending approval and release the installation guard. Automatic installation attempts each version at most once, never automatically retries failures, and leaves manual review available. Preserve Tern's protection of linked development checkouts.
-- Pending installation status survives reload. On disk-confirmed success, persist `completed_version` and remove pending state. `window.luau` delivers the **Updated!** toast after reload without a panel, acknowledging it under `plugin-update-toast:v1`; the window must not rewrite host-owned updater preferences.
-- At startup, clear a saved installation failure only when the installed version reaches its target `latest_version`. Keep check failures with no target and failures targeting newer versions.
-- A shared host guard excludes installation and active permanent deletion, including queued deletions that become ready during installation. Update checks never modify the library/index.
+- This fork has no in-app updater; install updates through the package manager or linked checkout. Tern CLI executable discovery is used only by chat launch.
 
 ## Deletion safety
 
@@ -118,7 +114,7 @@ For a new harness, follow [docs/adding-a-harness.md](docs/adding-a-harness.md) r
 - `tern-projects://follow?` must not require a focused panel (Refresh and panel init ask from the background). It only answers the calling pane, with the folder of a shell in that pane's own tab.
 - While Settings is open, request a keymap snapshot every second. Stop stale polling through pane/generation liveness; identical snapshots must not redraw or disturb dialogs. Tern's Keyboard editor may omit unbound plugin actions: expose copyable IDs and the native settings-file command without inventing defaults.
 - Fresh chats use the primary project directory as `cwd`. Pass additional folders through supported harness flags (such as `--add-dir`), or warn before launching primary-only. Quote commands per OS: `shell_join` on Unix, Base64-encoded command blocks on Windows.
-- Open tabs and splits through the host CLI, resolving the panel's exact window and session before creation and focus. Splits target the first non-Projects pane in the origin tab (the origin panel if alone). Never substitute the CLI's default window or session when the panel cannot be found.
+- Open tabs and splits through the host CLI, resolving the panel's exact window and session before creation and focus. Splits prefer the followed shell if it is in the same tab, otherwise a sibling (or the panel when alone). Never substitute a default window or session if the origin cannot be found.
 - New chat and Resume have separate plugin KV placement preferences and both default to a tab. Each can split right/down or open a local desktop window; external app resumes retain their own placement.
 - Create `launch:<nonce>` claims after the host CLI fails or when New window requires the desktop process. Store the pane, command, directory, placement and launch kind in the claim; pass only its nonce in the link. Require the exact live focused Projects panel on the local host, expire after 10 seconds, and consume before creation.
 - Resolve Codex/Claude Resume commands at both launch boundaries: current persisted host ACP preferences for the CLI, and current window preferences for link fallback. Preserve backend/copy commands and `agents.auto_acp` / `agents.keep_tui` opt-outs.
