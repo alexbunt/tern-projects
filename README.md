@@ -62,7 +62,7 @@ Tern's native New Tab chooser and Agent choice require **New Tabs** to use the c
 
 Switching sessions keeps programs running. Closing a Tern window and reopening it with `tern reopen` retains its panes and programs; browser pages reload. A daemon stop is different: it stops programs. A cold restart may restore panes, but not the original processes.
 
-Close a workspace's Tern session separately from **Remove Workspace**. Removal checks for live panes, dirty worktrees and uncertain identities, then removes worktrees without force. The preview warns about ignored files, which can be lost. Branches are retained; publication is not inferred from remote-tracking refs. Multiple repositories have no atomic merge or removal.
+Close a workspace's Tern session separately from **Remove Workspace**. Removal checks for live panes, dirty worktrees and uncertain identities, then removes worktrees without force. Close other Tern windows and clients first so native file and browser panes can be checked. The preview warns about ignored files, which can be lost. Branches are retained; publication is not inferred from remote-tracking refs. Multiple repositories have no atomic merge or removal.
 
 ## Disposable OVNFS checkouts (optional)
 

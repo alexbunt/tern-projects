@@ -16,6 +16,7 @@ export type DockEntry = {
 local by_panel: { [number]: DockEntry } = {}
 local by_git: { [number]: DockEntry } = {}
 local pending_panel: { [number]: number } = {}
+local opening_panel: { [number]: any } = {}
 local last_cwd: { [number]: string } = {}
 local dismissed: { [number]: boolean } = {}
 local open_seq = 0
@@ -177,6 +178,8 @@ end
 -- Closes the GitGraph paired with `panel_id`, if any, and cancels any in-flight open.
 function M.close_for_panel(cx: any, panel_id: number?): boolean
 	if panel_id == nil then return false end
+	opening_panel[panel_id] = nil
+	if tern.kv and tern.kv.set then pcall(tern.kv.set, "git-dock-opening:v1:" .. current_window_key(cx) .. ":" .. tostring(panel_id), nil) end
 	pending_panel[panel_id] = nil
 	if not cx or not cx.session then return false end
 	prune(cx)
@@ -314,6 +317,35 @@ local function open_below(cx: any, panel_pane: number, target_cwd: string?, fall
 				save_kv(cx2)
 			end
 		end
+		local opening = opening_panel[panel_pane]
+		if opening and opening.root == repo_root then
+			pending_panel[panel_pane] = opening.seq
+			if opts.focus_git then opening.opts.focus_git = true end
+			return
+		end
+
+		local marker_key = "git-dock-opening:v1:" .. current_window_key(cx2) .. ":" .. tostring(panel_pane)
+		local marker_ok, marker = pcall(tern.kv.get, marker_key)
+		if not opening and marker_ok and type(marker) == "table" and marker.tab == tab and marker.root == repo_root then
+			local candidate: number? = nil
+			for _, pane in cx2.session:panes() do
+				if pane.tab == tab and pane.kind == "git" and pane.path == repo_root
+					and not table.find(marker.preexisting or {}, pane.pane)
+					and is_directly_below(cx2, tab, panel_pane, pane.pane) then
+					if candidate then candidate = nil; break end
+					candidate = pane.pane
+				end
+			end
+			pending_panel[panel_pane] = nil
+			if candidate then
+				set_pair({panel = panel_pane, git = candidate, tab = tab, root = repo_root})
+				save_kv(cx2)
+				pcall(tern.kv.set, marker_key, nil)
+				if opts.focus_git then pcall(function() cx2.layout:focus(candidate) end) end
+			end
+			return
+		end
+
 
 		-- Capture focus right before focusing panel_pane so follow/unpark restores where the user actually is.
 		local target_focus: number? = opts.return_focus
@@ -335,9 +367,16 @@ local function open_below(cx: any, panel_pane: number, target_cwd: string?, fall
 		for _, p in cx2.session:panes() do
 			preexisting[p.pane] = true
 		end
+		local opening = {seq = seq, root = repo_root, opts = opts}
+		opening_panel[panel_pane] = opening
+		local previous = {}
+		for id in preexisting do table.insert(previous, id) end
+		pcall(tern.kv.set, marker_key, {tab = tab, root = repo_root, preexisting = previous})
 
 		cx2.layout:focus(panel_pane)
 		cx2.git:open(repo, { how = "below" }):next(function(git_pane: any, err2: any, cx3: any)
+			if opening_panel[panel_pane] == opening then opening_panel[panel_pane] = nil end
+			if pending_panel[panel_pane] == seq then pcall(tern.kv.set, marker_key, nil) end
 			if pending_panel[panel_pane] ~= seq then
 				-- Superseded or cancelled while git:open was in flight: close any newly spawned pane.
 				if err2 == nil and type(git_pane) == "number" and not preexisting[git_pane] and git_pane ~= panel_pane and find_pane(cx3, git_pane) ~= nil then
@@ -493,6 +532,8 @@ function M.start(kind: string?)
 		local id = ev and ev.pane
 		if type(id) ~= "number" then return end
 		pending_panel[id] = nil
+		opening_panel[id] = nil
+		if tern.kv and tern.kv.set then pcall(tern.kv.set, "git-dock-opening:v1:" .. current_window_key(cx) .. ":" .. tostring(id), nil) end
 		last_cwd[id] = nil
 		dismissed[id] = nil
 		local as_panel = by_panel[id]

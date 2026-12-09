@@ -604,7 +604,7 @@ fn validate_live_cwds(workspace: &Workspace, live_cwds: &[String]) -> Result<()>
     for cwd in live_cwds {
         ensure!(Path::new(cwd).is_absolute(), "live pane cwd is not absolute: {cwd}");
         let canonical = fs::canonicalize(cwd).with_context(|| format!("cannot verify live pane cwd {cwd}"))?;
-        ensure!(canonical.is_dir(), "live pane cwd is not a directory: {cwd}");
+        ensure!(canonical.is_dir() || canonical.is_file(), "live pane path is not a regular file or directory: {cwd}");
         ensure!(!workspace.repositories.iter().any(|repo| canonical.starts_with(&repo.path)
             || Path::new(cwd).starts_with(&repo.path)), "live pane uses workspace worktree: {cwd}");
     }

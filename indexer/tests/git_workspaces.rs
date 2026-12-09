@@ -287,6 +287,17 @@ fn removal_revalidates_dirty_files_ignored_paths_live_aliases_and_identity() {
     assert!(blocked["confirmation"].is_null());
     assert!(blocked["live_error"].as_str().unwrap().contains("live pane uses workspace worktree"));
     f.fails(remove(&preview, &[&live]), "live pane uses workspace worktree");
+    let workspace_file = path.join("sub/tracked");
+    let file_alias = f.root.join("file-alias");
+    symlink(&workspace_file, &file_alias).unwrap();
+    for file in [&workspace_file, &file_alias] {
+        let blocked = f.call(json!({"op":"git-workspace-remove-preview", "id":"workspace-1", "live_cwds":[file]}));
+        assert_eq!(blocked["can_remove"], false);
+        assert!(blocked["live_error"].as_str().unwrap().contains("live pane uses workspace worktree"));
+        f.fails(remove(&preview, &[file]), "live pane uses workspace worktree");
+    }
+    let unrelated_file = repo.join("sub/tracked");
+    assert_eq!(f.call(json!({"op":"git-workspace-remove-preview", "id":"workspace-1", "live_cwds":[unrelated_file]}))["can_remove"], true);
     f.fails(remove(&preview, &[&f.root.join("unknown-cwd")]), "cannot verify live pane cwd");
     let moved = f.root.join("moved");
     f.git(&repo, &["worktree", "move", path.to_str().unwrap(), moved.to_str().unwrap()]);

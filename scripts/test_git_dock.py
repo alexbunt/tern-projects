@@ -31,6 +31,7 @@ local function make_env(win_key)
     local panes, focused_id = {}, nil
     local toasts, closed, moves, opened = {}, {}, {}, {}
     local git_repo_behavior, git_open_behavior = nil, nil
+    local deferred_opens = nil
     local layout_by_tab = {}
     local host_kind = "local"
 
@@ -84,7 +85,11 @@ local function make_env(win_key)
                 return {
                     next = function(_, fn)
                         local gid, err = git_open_behavior(repo, opts)
-                        fn(gid, err, cx)
+                        if deferred_opens then
+                            table.insert(deferred_opens, function() fn(gid, err, cx) end)
+                        else
+                            fn(gid, err, cx)
+                        end
                     end,
                 }
             end,
@@ -148,6 +153,13 @@ __SOURCE__
         set_repo_behavior = function(fn) git_repo_behavior = fn end,
         set_open_behavior = function(fn) git_open_behavior = fn end,
         set_layout = function(tab, l) layout_by_tab[tab] = l end,
+        defer_open_callbacks = function()
+            deferred_opens = {}
+            return function()
+                while #deferred_opens > 0 do table.remove(deferred_opens, 1)() end
+                deferred_opens = nil
+            end
+        end,
         git_open_raw = function(fn) cx.git.open = fn end,
     }
 end
@@ -328,6 +340,51 @@ u.hooks.pane_closed({ pane = ug1 }, u.cx)
 local calls_when_dismissed = repo_calls
 u.mod.recheck(u.cx, 502, "/work/proj", 501)
 check(repo_calls == calls_when_dismissed and u.mod.git_for(u.cx, 502) == nil, "recheck respects manual dismissal")
+
+-- 12. A manual command arriving before a same-repo follow open settles focuses that pane.
+local a = make_env("wOverlap")
+table.insert(a.panes, { pane = 601, kind = "terminal", tab = 1, cwd = "/repo/alpha" })
+table.insert(a.panes, { pane = 602, kind = "plugin", block = PANEL, tab = 1 })
+a.set_focus(601)
+local settle_opens = a.defer_open_callbacks()
+a.mod.follow(a.cx, 602, "/repo/alpha", 601)
+a.mod.toggle(a.cx, 602, "/repo/alpha/subdir", 601)
+check(#a.panes == 3, "overlapping opens never show two same-repo Git panes")
+settle_opens()
+local ag = a.mod.git_for(a.cx, 602)
+check(ag ~= nil and a.get_focus() == ag and #a.panes == 3, "manual command focuses the one pending dock pane")
+a.mod.toggle(a.cx, 602, "/repo/alpha", 601)
+check(a.find(ag) == nil and a.get_focus() == 602, "next manual command closes the dock and focuses Projects")
+
+-- 13. Reload after native placement but before the callback wrote the pair to KV.
+local old = make_env("wDroppedCallback")
+table.insert(old.panes, { pane = 701, kind = "terminal", tab = 1, cwd = "/repo/alpha" })
+table.insert(old.panes, { pane = 702, kind = "plugin", block = PANEL, tab = 1 })
+table.insert(old.panes, { pane = 703, kind = "git", tab = 1, path = "/repo/alpha" })
+local restored_layout = { tab = 1, root = { split = "right",
+    [1] = { split = "down", [1] = { pane = 702 }, [2] = { pane = 704 } },
+    [2] = { split = "down", [1] = { pane = 701 }, [2] = { pane = 703 } },
+} }
+old.set_focus(701)
+old.defer_open_callbacks()
+old.set_open_behavior(function(repo)
+    table.insert(old.panes, { pane = 704, kind = "git", tab = 1, path = repo.root })
+    old.set_layout(1, restored_layout)
+    return 704, nil
+end)
+old.mod.follow(old.cx, 702, "/repo/alpha", 701)
+
+local restored = make_env("wDroppedCallback")
+for _, pane in old.panes do table.insert(restored.panes, pane) end
+restored.set_layout(1, restored_layout)
+restored.set_focus(701)
+restored.tick()
+restored.mod.follow(restored.cx, 702, "/repo/alpha/subdir", 701)
+check(restored.mod.git_for(restored.cx, 702) == 704 and #restored.panes == 4 and restored.get_focus() == 701,
+    "reload reuses the already-stacked Git pane without opening another or stealing focus")
+restored.mod.toggle(restored.cx, 702, "/repo/alpha", 701)
+check(restored.find(704) == nil and restored.find(703) ~= nil and restored.get_focus() == 702,
+    "toggle closes the restored dock, not the independent same-repo Git pane")
 
 print("Git dock: " .. tostring(assertions) .. " assertions passed (no window)")
 '''.replace("__SOURCE__", source)

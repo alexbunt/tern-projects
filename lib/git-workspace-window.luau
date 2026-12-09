@@ -175,6 +175,26 @@ function M.authorize_chat(id: any, origin: number, cwd: string, resuming: boolea
 	end)
 end
 
+local function file_url_path(url: string): string?
+	local path = url:sub(6)
+	if path:sub(1, 2) == "//" then
+		local authority, local_path = path:match("^//([^/]*)(/.*)$")
+		if not authority or not local_path or (authority ~= "" and authority:lower() ~= "localhost") then return nil end
+		path = local_path
+	end
+	if path:sub(1, 1) ~= "/" or path:sub(1, 2) == "//" or path:find("[%s%c?#\\]")
+		or (path:gsub("%%%x%x", "")):find("%%") or path:find("%%2[fF]") or path:find("%%5[cC]") then
+		return nil
+	end
+	path = fmt.unpct(path)
+	-- The browser can normalize dot segments before the filesystem sees them.
+	if not utf8.len(path) or path:find("%c") or path:find("/%.%.?/") or path:find("/%.%.?$") then return nil end
+	if tern.runtime.os == "windows" then
+		return if path:match("^/%a:/") then path:sub(2) else nil
+	end
+	return path
+end
+
 local function host_cwds(cx: WindowCx, cb: (WindowCx, {string}?, string?) -> ())
 	local window_key = cx:window_key()
 	local done = false
@@ -189,7 +209,12 @@ local function host_cwds(cx: WindowCx, cb: (WindowCx, {string}?, string?) -> ())
 			end
 			local matched_window = false
 			for _, client in inventory.clients do
-				if client.kind == "window" and client.window == window_key then matched_window = true; break end
+				if client.kind ~= "cli" then
+					if client.kind ~= "window" or client.window ~= window_key or matched_window then
+						cb(win, nil, "Close other Tern windows and clients before removing this workspace."); return
+					end
+					matched_window = true
+				end
 			end
 			if not matched_window then cb(win, nil, "The Tern daemon did not confirm this window's identity."); return end
 			local cwds, seen, inspected = tern.json.array(), {}, {}
@@ -198,30 +223,43 @@ local function host_cwds(cx: WindowCx, cb: (WindowCx, {string}?, string?) -> ())
 				if not seen[cwd] then seen[cwd] = true; table.insert(cwds, cwd) end
 				return true
 			end
+			local function native_paths(p: any): boolean
+				if p.path ~= nil and p.path ~= NULL then
+					if not include(p.path) then return false end
+				elseif p.kind == "git" or p.kind == "file" then return false end
+				if p.url == nil or p.url == NULL then return p.kind ~= "browser" end
+				local scheme = if type(p.url) == "string" then p.url:match("^([%a][%w+%.%-]*):") else nil
+				return scheme ~= nil and (scheme:lower() ~= "file" or include(file_url_path(p.url)))
+			end
 			for _, p in inventory.panes do
 				if type(p) ~= "table" or type(p.pane) ~= "number" or (p.exited ~= nil and p.exited ~= NULL and type(p.exited) ~= "number") then
 					cb(win, nil, "Unknown pane in the local Tern daemon inventory."); return
 				end
 				inspected[p.pane] = true
-				if type(p.exited) ~= "number" and not include(p.cwd) then
-					cb(win, nil, "A live Tern pane has an unknown working directory."); return
+				if type(p.exited) ~= "number" then
+					if not native_paths(p) then cb(win, nil, "A live Tern block has an unknown workspace association."); return end
+					if not include(p.cwd) and p.kind ~= "file" and p.kind ~= "git" and p.kind ~= "browser" then
+						cb(win, nil, "A live Tern pane has an unknown working directory."); return
+					end
 				end
 			end
 			local host = local_host(win)
 			if not host then cb(win, nil, "Local host no longer available."); return end
 			local local_panes = {}
 			for _, id in host.panes do local_panes[id] = true end
-			-- Re-read window view to include native blocks and changes made while inspect ran.
+			-- Window-only native blocks can be parked outside the host's pane list.
 			for _, p in win.session:panes() do
 				inspected[p.pane] = true
-				if local_panes[p.pane] and p.block ~= KIND and p.exited == nil then
+				if p.block ~= KIND and p.exited == nil then
 					if p.kind == "terminal" or p.kind == "agent" or p.kind == "plugin" then
-						if not include(p.cwd) then cb(win, nil, "A live Tern pane has an unknown working directory."); return end
-					elseif p.cwd and p.cwd ~= "" then include(p.cwd)
-					elseif p.kind == "git" and p.path and p.path ~= "" then include(p.path)
-					elseif p.kind == nil or p.kind == "git" or p.kind == "file"
-						or (p.kind == "browser" and p.url and p.url:match("^file:")) then
-						cb(win, nil, "A live Tern block has an unknown workspace association."); return
+						if local_panes[p.pane] and not include(p.cwd) then
+							cb(win, nil, "A live Tern pane has an unknown working directory."); return
+						end
+					else
+						include(p.cwd)
+						if p.kind == nil or not native_paths(p) then
+							cb(win, nil, "A live Tern block has an unknown workspace association."); return
+						end
 					end
 				end
 			end
