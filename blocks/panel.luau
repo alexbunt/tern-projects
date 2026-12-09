@@ -11,11 +11,13 @@ local c = require("../lib/ui")
 local chat_launch = require("../lib/chat-launch")
 local tern_executable = require("../lib/tern-executable")
 local workspaces = require("../lib/workspaces")
+local git_workspace = require("../lib/git-workspace-panel")
 
 local PAGE = 150 -- rendered list rows; Tern virtualizes (and unwires row actions) past 200
 local SEARCH_PAGE = 50
 local NAME_FIELD = "layer.editor.form.name"
 local RENAME_FIELD = "layer.confirm:rename.body.name"
+local WORKSPACE_NAME_FIELD = "layer.confirm:workspace-name.body.name"
 local SEARCH_FIELD = "main.searchbox.query"
 local NULL = (tern.json :: any).null
 local LAUNCH_CLAIM_LIFETIME = 10 -- seconds; window.luau rejects claims outside the same bound
@@ -88,14 +90,10 @@ local function rebuild(s: any)
 		for _, b in ref.buttons or {} do add(b.row, "cardbtn", b, k) end
 	end
 	if s.mode == "projects" then
-		if #s.pinned > 0 then
-			add("h:pinned", "header", {label = "Pinned"})
-			for _, chat in s.pinned do add("pin:" .. chat.uid, "session", chat) end
-		end
 		add("h:projects", "header", {label = if s.view == "mine" then "Projects" else "Folders"})
 		if s.loaded and #s.projects == 0 then
 			if s.view == "mine" then
-				card("card:first", {icon = "folder-plus", title = "No projects yet", body = "Group chats from one or more folders, like an app and its API, into a project.", buttons = {
+				card("card:first", {icon = "folder-plus", title = "No projects yet", body = "Add one or more source folders to a project, then create a Git workspace.", buttons = {
 					{row = "create", label = "Create project", act = "create", variant = "primary", icon = "plus"},
 					{row = "discover", label = "Browse discovered folders", act = "view=discovered", variant = "ghost"},
 				}})
@@ -106,7 +104,21 @@ local function rebuild(s: any)
 		for _, p in s.projects do
 			local key = project_key(s, p)
 			add(key, "project", p)
-			if s.expanded[key] then
+			if (s.view == "mine" and git_workspace.expanded(key, true)) or (s.view ~= "mine" and s.expanded[key]) then
+				if s.view == "mine" then
+					local children = s.git_groups[tostring(p.id)] or {}
+					for _, w in children do
+						local wk = "workspace:" .. w.id
+						add(wk, "git-workspace", w, key)
+						if git_workspace.expanded(wk, false) then
+							for _, chat in w.chats or {} do
+								add(wk .. ":" .. chat, "git-workspace-chat", {uid = chat, chat = s.git_chats[chat]}, wk)
+							end
+						end
+					end
+					if #children == 0 and s.git_loaded then add(key .. ":workspace", "git-workspace-new", p, key) end
+					continue
+				end
 				local chats = p.sessions or {}
 				if #chats == 0 then add(key .. ":start", "start", p, key) end
 				local shown = math.min(#chats, if s.more[key] then 25 else 5)
@@ -115,6 +127,10 @@ local function rebuild(s: any)
 				if s.more[key] and shown > 5 then add(key .. ":fewer", "fewer", p, key) end
 				if (p.count or 0) > shown and (s.more[key] or #chats <= shown) then add(key .. ":older", "older", p, key) end
 			end
+		end
+		if #s.pinned > 0 then
+			add("h:pinned", "header", {label = "Pinned"})
+			for _, chat in s.pinned do add("pin:" .. chat.uid, "session", chat) end
 		end
 		add("h:recent", "header", {label = "Recents", filter = s.recent_filter})
 		local key = recent_key(s)
@@ -153,6 +169,44 @@ local reload: (any) -> ()
 local action: (any, string, string?) -> ()
 local end_launch_wait: (any) -> ()
 local follow_preview: (any) -> ()
+local workspace_action: (any, string, any, boolean?) -> ()
+local workspace_resume: (any, any, string) -> ()
+
+local function git_reload(s: any)
+	s.git_gen += 1
+	local gen = s.git_gen
+	cli.request({op = "git-workspace-list"}, function(data, err)
+		if not live(s) or gen ~= s.git_gen then return end
+		s.git_error = err
+		if not err then
+			local groups, by_id, by_chat = {}, {}, {}
+			for _, w in data.workspaces or {} do
+				if w.state == "removed" then continue end
+				by_id[w.id] = w
+				local project_id = tostring(w.project_id)
+				local group = groups[project_id]
+				if not group then group = {}; groups[project_id] = group end
+				table.insert(group, w)
+				for _, uid in w.chats or {} do by_chat[uid] = if by_chat[uid] == nil then w else false end
+			end
+			for _, uid in data.removed_chat_uids or {} do if by_chat[uid] == nil then by_chat[uid] = false end end
+			s.git_groups, s.git_by_id, s.git_by_chat = groups, by_id, by_chat
+			s.git_loaded = true
+		end
+		rebuild(s)
+		s.cx:render()
+	end)
+end
+
+local function workspace_active(s: any)
+	git_workspace.active(s, function() if live(s) then rebuild(s); s.cx:render() end end)
+end
+
+local function fold(s: any, key: string, expanded: boolean)
+	if s.view == "mine" then git_workspace.set_expanded(s, key, expanded)
+	else s.expanded[key] = expanded end
+	rebuild(s)
+end
 
 -- Launch waiting: New chat reports a stage and a deadline instead of going quiet ------
 local LAUNCH_TIMEOUT = {["launch-plan"] = 15000, harnesses = 65000}
@@ -192,9 +246,7 @@ local function wait_text(s: any, in_picker: boolean): string
 	return if s.launch_phase == "harnesses" then "Checking installed tools…" else "Preparing launch…"
 end
 
-local function launch_timeout_text(): string
-	return if cli.status() then "The backend is still building. Retry when the build finishes." else "Preparing new chat timed out. Retry or choose another tool."
-end
+local LAUNCH_TIMEOUT_TEXT = "Preparing new chat timed out. Retry or choose another tool."
 
 local function begin_launch_wait(s: any, phase: string)
 	end_launch_wait(s)
@@ -220,7 +272,7 @@ local function begin_launch_wait(s: any, phase: string)
 		tern.timer(LAUNCH_TIMEOUT[phase], function()
 			if not current() then return end
 			local p = s.picker
-			local text = launch_timeout_text()
+			local text = LAUNCH_TIMEOUT_TEXT
 			cancel_flow(s)
 			-- Verified tools remain actionable after a plan timeout; survey seeds never do.
 			if p then
@@ -257,6 +309,7 @@ end
 local function mutate(s: any, payload: any, done: ((any) -> ())?, on_err: ((string) -> ())?)
 	if s.busy then return end
 	local conf, p = s.confirm, s.picker
+	local workspace_change = string.match(payload.op, "^git%-workspace%-") ~= nil
 	local verb = if payload.op == "delete" then "Deleting…" elseif payload.op == "project-remove" then "Removing…" elseif payload.op == "source-ignore" then "Ignoring…" elseif payload.op == "source-unignore" then "Unignoring…" elseif payload.assignment then "Moving…" elseif payload.archived == false then "Restoring…" else "Saving…"
 	s.busy = true; s.busy_label = verb; s.busy_shown = false
 	local busy = {}
@@ -269,6 +322,7 @@ local function mutate(s: any, payload: any, done: ((any) -> ())?, on_err: ((stri
 	request(s, payload, function(data)
 		s.busy = false; s.busy_label = nil; s.error = nil
 		if done then done(data) else toast(s, "success", "Changes saved") end
+		if workspace_change then git_reload(s); git_workspace.changed(s) end
 		reload(s)
 	end, "mutation", function(err)
 		s.busy_label = nil
@@ -277,6 +331,7 @@ local function mutate(s: any, payload: any, done: ((any) -> ())?, on_err: ((stri
 		else s.error = err; s.error_reload = false end
 		toast(s, "error", "Couldn't complete the change", fmt.error(err))
 		if on_err then on_err(err) end
+		if workspace_change then git_reload(s); git_workspace.changed(s) end
 	end)
 end
 reload = function(s: any)
@@ -298,6 +353,11 @@ reload = function(s: any)
 			if s.mode == "search" then s.results = data.sessions or {}; s.total = data.total or 0
 			else
 				s.projects = data.projects or {}; s.pinned = data.pinned or {}; s.settings = data.settings or s.settings; s.ignored_sources = data.ignored_sources or s.ignored_sources
+				local chats = {}
+				for _, chat in s.pinned do chats[chat.uid] = chat end
+				for _, chat in data.recent or {} do chats[chat.uid] = chat end
+				for _, p in s.projects do for _, chat in p.sessions or {} do chats[chat.uid] = chat end end
+				s.git_chats = chats
 				-- Only this scope's answer may replace its rows; a stale or mismatched reply is dropped.
 				if s.mode == "projects" and s.recent_pending == key then
 					s.recent = data.recent or {}; s.recent_scope = key; s.recent_error = nil; s.recent_pending = nil
@@ -356,6 +416,8 @@ local function refresh(s: any, automatic: boolean?)
 	-- The window answers with the followed shell's folder (see lib/follow-cwd).
 	s.cx:open("tern-projects://follow?")
 	if not automatic then workspaces.detect(s) end
+	workspace_active(s)
+	git_reload(s)
 	reload(s)
 	if s.mode == "workspaces" then return end
 	if s.indexing or not live(s) then return end
@@ -363,7 +425,7 @@ local function refresh(s: any, automatic: boolean?)
 	cli.run({"index"}, cli.TIMEOUT_INDEX, function(_, err)
 		if not live(s) then return end
 		s.indexing = false
-		if err then s.error = err; s.error_reload = false; s.cx:render() else s.indexed_at = os.time(); reload(s) end
+		if err then s.error = err; s.error_reload = false; s.cx:render() else s.indexed_at = os.time(); git_reload(s); reload(s) end
 	end)
 end
 -- Open dialogs, menus and the Recents page stay; only lists scoped to the folder reload.
@@ -402,7 +464,7 @@ local function chat_placement(kind: string): ChatPlacement
 	end
 	return "tab"
 end
-local function open_chat(s: any, cwd: string, command: string, resuming: boolean)
+local function open_chat(s: any, cwd: string, command: string, resuming: boolean, workspace_id: string?)
 	if not live(s) then return end
 	if cwd == "" or command == "" or string.find(cwd, "[%z\r\n]") or string.find(command, "[%z\r\n]") then
 		toast(s, "error", "Invalid chat launch", "The working directory or command is missing or invalid.")
@@ -410,6 +472,10 @@ local function open_chat(s: any, cwd: string, command: string, resuming: boolean
 	end
 	clear_launch_claim(s)
 	local placement = chat_placement(if resuming then "resume-placement" else "new-chat-placement")
+	if workspace_id and placement == "window" then
+		placement = "tab"
+		toast(s, "info", "Opening in this workspace", "Workspace chats stay in the workspace's Tern session.")
+	end
 	local function open_in_window()
 		if not live(s) then return end
 		-- A CLI attempt may have timed out; authorize the window with a fresh lifetime.
@@ -420,6 +486,7 @@ local function open_chat(s: any, cwd: string, command: string, resuming: boolean
 		local key = "launch:" .. nonce
 		local ok, err = pcall(tern.kv.set, key, {
 			pane = s.cx.pane, cwd = cwd, command = command, placement = placement, resuming = resuming, created = created,
+			git_workspace_id = workspace_id,
 			executable = if placement == "window" then tern_executable() else nil,
 		})
 		if not ok then s.error = "Cannot authorize chat launch: " .. tostring(err); s.cx:render(); return end
@@ -431,10 +498,20 @@ local function open_chat(s: any, cwd: string, command: string, resuming: boolean
 		local opened, failure = pcall(function() s.cx:open("tern-projects://launch?n=" .. fmt.pct(nonce)) end)
 		if not opened then clear_launch_claim(s); s.error = "Cannot open chat launch: " .. tostring(failure); s.cx:render() end
 	end
-	if placement == "window" then open_in_window()
+	if workspace_id or placement == "window" then open_in_window()
 	else chat_launch.open(s.cx.pane, cwd, command, placement, resuming, function() return live(s) end, open_in_window, s.follow_pane) end
 end
 local function resume(s: any, chat: any)
+	local w = s.git_by_chat[chat.uid]
+	if w then workspace_resume(s, w, chat.uid); return end
+	if w == false then
+		toast(s, "warning", "Chat workspace is unavailable", "The associated workspace was removed or could not be identified.")
+		return
+	end
+	if not s.git_loaded or s.git_error or not s.git_context_known or s.git_active then
+		toast(s, "error", "Cannot resume outside a verified workspace", "Choose Resume on the workspace that owns this chat, or leave the workspace to resume unrelated history.")
+		return
+	end
 	local r = chat.resume
 	if not r then return end
 	if r.kind == "spawn" then
@@ -898,11 +975,11 @@ end
 
 -- Launching ------------------------------------------------------------------------------
 
-local function launch_route(s: any, plan: any)
+local function launch_route(s: any, plan: any, resuming: boolean?)
 	if not live(s) then return end
 	if type(plan.cwd) ~= "string" or type(plan.command) ~= "string" then s.error = "The launch plan was incomplete."; return end
 	s.picker = nil; s.confirm = nil; s.pending_plan = nil
-	open_chat(s, plan.cwd, plan.command, false)
+	open_chat(s, plan.cwd, plan.command, resuming == true, s.launch_target and s.launch_target.workspace_id)
 end
 launch_plan = function(s: any, harness: string, from_default: boolean)
 	local target = s.launch_target
@@ -910,7 +987,8 @@ launch_plan = function(s: any, harness: string, from_default: boolean)
 	s.launch_harness = harness
 	begin_launch_wait(s, "launch-plan")
 	if s.picker then s.picker.state = "loading"; s.picker.message = "Preparing launch…" end
-	local payload = {op = "launch-plan", harness = harness, project_id = target.project_id, cwd = target.cwd}
+	local payload = if target.workspace_id then {op = "git-workspace-launch-plan", id = target.workspace_id, harness = harness}
+		else {op = "launch-plan", harness = harness, cwd = target.cwd}
 	request(s, payload, function(plan)
 		end_launch_wait(s)
 		if #(plan.warnings or {}) == 0 then launch_route(s, plan); return end
@@ -957,11 +1035,7 @@ launch_plan = function(s: any, harness: string, from_default: boolean)
 	end, "launch", function(err)
 		end_launch_wait(s)
 		local message = fmt.error(err)
-		if target.project_id and string.find(err, "Primary source folder is missing or unreadable", 1, true) then
-			s.picker = nil
-			s.confirm = {kind = "missing-primary", title = "Primary folder is unavailable", body = {c.note(message), c.note("Edit the project to choose another primary source folder.")},
-				buttons = {{id = "cancel", label = "Cancel"}, {id = "edit-launch-project", label = "Edit project…", variant = "primary"}}, focus = 1, data = target}
-		elseif from_default and (string.find(err, " CLI is not installed", 1, true) or string.find(err, " is unavailable:", 1, true)) then
+		if from_default and (string.find(err, " CLI is not installed", 1, true) or string.find(err, " is unavailable:", 1, true)) then
 			-- The default tool is gone: say why and hand over to the picker instead of failing quietly.
 			s.default_unavailable = fmt.agent_label(harness) .. " isn't available. " .. message
 			toast(s, "error", "Couldn't prepare new chat", message)
@@ -973,9 +1047,11 @@ end
 local function launch_target_for(s: any, key: string?): boolean
 	local row = s.rows[key or s.sel or ""]
 	if row and row.parent then row = s.rows[row.parent] end
+	if row and row.kind == "git-workspace" then return false end
 	if row and row.kind == "project" then
 		local p = row.ref
-		s.launch_target = if s.view == "mine" then {project_id = tostring(p.id), label = project_name(p), folders = #(p.folders or {})} else {cwd = p.root, label = project_name(p), folders = 1}
+		if s.view == "mine" then return false end
+		s.launch_target = {cwd = p.root, label = project_name(p), folders = 1}
 		return true
 	end
 	if row and row.kind == "session" and type(row.ref.cwd) == "string" and row.ref.cwd ~= "" then
@@ -993,6 +1069,20 @@ start_launch = function(s: any, choose: boolean)
 end
 local function new_chat(s: any, key: string?, choose: boolean)
 	if s.launch_pending then return end
+	local row = s.rows[key or s.sel or ""]
+	if row and row.kind == "git-workspace-chat" then row = s.rows[row.parent] end
+	if row and row.kind == "git-workspace" then workspace_action(s, "workspace-new-chat", row.ref, choose); return end
+	local active = s.git_by_id[s.git_active or ""]
+	if active then workspace_action(s, "workspace-new-chat", active, choose); return end
+	if row and row.kind == "session" then
+		local associated = s.git_by_chat[row.ref.uid]
+		if associated then workspace_action(s, "workspace-new-chat", associated, choose); return end
+		if associated == false then toast(s, "warning", "Chat workspace is unavailable"); return end
+	end
+	if not s.git_loaded or s.git_error or not s.git_context_known or s.git_active or (row and s.view == "mine" and (row.kind == "project" or row.kind == "git-workspace-new")) then
+		toast(s, "info", "Choose a workspace first", "Open a workspace under its project to start a chat in the worktree.")
+		return
+	end
 	cancel_flow(s)
 	if not launch_target_for(s, key) then
 		s.editor = editor.new({name = "", folders = {}})
@@ -1006,6 +1096,141 @@ local function new_chat(s: any, key: string?, choose: boolean)
 	start_launch(s, choose)
 end
 
+local function workspace_name(s: any, data: any, creating: boolean)
+	cancel_flow(s)
+	s.confirm = {kind = "workspace-name", title = if creating then "New workspace" else "Rename workspace",
+		data = {op = if creating then "git-workspace-create" else "git-workspace-rename",
+			id = if creating then git_workspace.id(s.cx.pane) else data.id,
+			project_id = if creating then tostring(data.id) else nil},
+		body = {c.note(if creating then "Git creates worktrees from committed source files. Local changes and ignored files are not copied."
+			else "Only the label changes. Worktree paths, branches, and the Tern session stay the same.", "muted")},
+		buttons = {{id = "cancel", label = "Cancel"}, {id = "workspace-name-save", label = if creating then "Create" else "Rename", variant = "primary"}},
+		focus = 2, field = tf.new(if creating then "" else data.name), selected_all = not creating}
+	s.cx:render(); s.cx:frame({{"focus", WORKSPACE_NAME_FIELD}})
+end
+
+local function workspace_window(s: any, act: string, w: any, params: any, done: ((any) -> ())?, failure: ((string, any?) -> ())?)
+	local flow = s.flow
+	git_workspace.window(s, act, w.id, params, function(status, err)
+		if not live(s) then return end
+		if act == "switch" or act == "close" or act == "remove" then
+			workspace_active(s); git_reload(s)
+		end
+		if err then
+			if failure and s.flow == flow then failure(err, status)
+			else toast(s, "error", "Workspace action failed", fmt.error(err)) end
+		elseif done and s.flow == flow then done(status) end
+		s.cx:render()
+	end)
+end
+
+local function workspace_info(s: any, w: any, removing: boolean)
+	local op = if removing then "git-workspace-remove-preview" else "git-workspace-inspect"
+	local function present(data: any, token: string?, blocked: string?)
+		local current = data.workspace
+		local body = git_workspace.repo_body(data)
+		if current.error then table.insert(body, 1, c.note(current.error)) end
+		if data.primary_available == false then table.insert(body, 1, c.note("Primary worktree folder is missing or could not be verified.")) end
+		local buttons = {{id = "cancel", label = if removing then "Cancel" else "Done"}}
+		if removing then
+			table.insert(body, c.note("Git removes the verified worktrees without force. The original folders and workspace branches are kept. Ignored files in the removed worktrees can be permanently lost. Live panes are checked again before removal."))
+			if type(current.session) == "table" then
+				table.insert(body, c.note("Close the Tern session separately before removing this workspace."))
+			elseif blocked then table.insert(body, c.note(fmt.error(blocked)))
+			elseif data.can_remove and token then
+				table.insert(buttons, {id = "workspace-remove-accept", label = "Remove worktrees", variant = "danger"})
+			else table.insert(body, c.note("Git cannot safely remove every remaining worktree.")) end
+		end
+		s.confirm = {kind = "workspace-info", title = (if removing then "Remove " else "Repository status · ") .. current.name,
+			body = body, buttons = buttons, focus = 1, data = {workspace = current, confirmation = token}}
+	end
+	if removing then
+		workspace_window(s, "remove-status", w, nil, function(status)
+			present(status.preview, status.confirmation, nil)
+		end, function(err, status)
+			if status and status.preview then present(status.preview, nil, err)
+			else request(s, {op = op, id = w.id}, function(data) present(data, nil, err) end, "workspace-info") end
+		end)
+	else
+		request(s, {op = op, id = w.id}, function(data) present(data, nil, nil) end, "workspace-info")
+	end
+end
+
+workspace_resume = function(s: any, w: any, uid: string)
+	if s.launch_pending then return end
+	cancel_flow(s)
+	if w.state ~= "ready" then workspace_info(s, w, false); return end
+	workspace_window(s, "status", w, nil, function(status)
+		if not status.active then toast(s, "info", "Open this workspace first", w.name); return end
+		for _, pane in status.panes or {} do
+			if pane.kind == "agent" then
+				toast(s, "warning", "A live agent may already own this chat", "Use Focus Live Pane to return to the agent, or close it before resuming.")
+				return
+			end
+		end
+		s.launch_target = {workspace_id = w.id, label = w.name}
+		begin_launch_wait(s, "launch-plan")
+		request(s, {op = "git-workspace-resume-plan", id = w.id, uid = uid}, function(plan)
+			end_launch_wait(s)
+			if #(plan.warnings or {}) == 0 then launch_route(s, plan, true); return end
+			local body = {}
+			for _, warning in plan.warnings do table.insert(body, c.note(warning)) end
+			for _, command in plan.manual_commands or {} do table.insert(body, c.note(command)) end
+			s.pending_plan = plan
+			s.confirm = {kind = "workspace-resume", title = "Resume with reduced folder scope?", body = body, focus = 1,
+				buttons = {{id = "cancel", label = "Cancel"}, {id = "workspace-resume-accept", label = "Resume", variant = "primary"}}}
+		end, "launch", function(err)
+			end_launch_wait(s)
+			toast(s, "error", "Couldn't resume in this workspace", fmt.error(err))
+		end)
+	end)
+end
+
+workspace_action = function(s: any, act: string, w: any, choose: boolean?)
+	if s.busy then return end
+	cancel_flow(s)
+	if act == "workspace-switch" then
+		if w.state == "ready" then workspace_window(s, "switch", w, nil, nil)
+		else workspace_info(s, w, false) end
+	elseif act == "workspace-rename" then workspace_name(s, w, false)
+	elseif act == "workspace-retry" then
+		mutate(s, {op = "git-workspace-retry", id = w.id}, function(data)
+			local updated = data.workspace
+			toast(s, if updated.state == "ready" then "success" else "warning", if updated.state == "ready" then "Workspace ready" else "Workspace still incomplete", updated.error)
+		end)
+	elseif act == "workspace-info" or act == "workspace-remove" then workspace_info(s, w, act == "workspace-remove")
+	elseif act == "workspace-close" then
+		s.confirm = {kind = "workspace-close", title = "Close " .. w.name .. "'s Tern session?",
+			body = {c.note("Closes the session's tabs and stops its running programs. Worktrees, branches, and chat history are kept.")},
+			buttons = {{id = "cancel", label = "Cancel"}, {id = "workspace-close-accept", label = "Close session", variant = "danger"}}, focus = 1, data = w}
+	elseif act == "workspace-new-tab" then workspace_window(s, "new-tab", w, nil, nil)
+	elseif act == "workspace-new-chat" then
+		if w.state ~= "ready" then workspace_info(s, w, false); return end
+		workspace_window(s, "status", w, nil, function(status)
+			if not status.active then toast(s, "info", "Open this workspace first", w.name); return end
+			s.launch_target = {workspace_id = w.id, label = w.name, folders = #(w.mapped_dirs or {})}
+			start_launch(s, choose == true)
+		end)
+	elseif act == "workspace-resume" then
+		local items = {}
+		for _, uid in w.chats or {} do
+			local chat = s.git_chats[uid]
+			table.insert(items, {id = uid, label = chat and chat.title or uid, icon = if chat then fmt.agent_icon(chat.agent or "") else "pen"})
+		end
+		open_picker(s, {kind = "workspace-resume", title = "Resume chat", subtitle = w.name, state = "ready", items = items, data = w,
+			noun = "associated chats", search = true, actions = {{id = "close", label = "Cancel", keys = {"esc"}}, {id = "choose", label = "Resume", keys = {"enter"}, primary = true}}})
+	elseif act == "workspace-focus" then
+		workspace_window(s, "status", w, nil, function(status)
+			local items = {}
+			for _, pane in status.panes or {} do
+				table.insert(items, {id = tostring(pane.pane), label = pane.title or ("Pane " .. tostring(pane.pane)), detail = pane.cwd, icon = "play"})
+			end
+			open_picker(s, {kind = "workspace-focus", title = "Focus live pane", subtitle = w.name, state = "ready", items = items, data = w,
+				noun = "live panes", actions = {{id = "close", label = "Cancel", keys = {"esc"}}, {id = "choose", label = "Focus", keys = {"enter"}, primary = true}}})
+		end)
+	end
+end
+
 -- Menus and confirmations -------------------------------------------------------------------
 
 -- One action list per row kind; "-" marks a separator in the keyboard menu (native menus skip it).
@@ -1016,8 +1241,26 @@ local function menu_entries(s: any, key: string): {string}
 		local ids = {"resume", "copy-resume-command", "copy-chat-id", "-", "rename…", if row.ref.pinned then "unpin" else "pin", if row.ref.project_pinned then "unpin-from-project" else "pin-in-project", "move-to-project…", if row.ref.archived then "restore" else "archive", "-", if s.mode == "search" then "search-options" else "panel-options", "-", "delete-permanently…"}
 		if previewable(row.ref) then table.insert(ids, 2, "preview") end
 		return ids
+	elseif row.kind == "git-workspace" then
+		local w = row.ref
+		local ids = {}
+		if w.state == "ready" then
+			ids = {"workspace-new-tab", "workspace-new-chat", "workspace-new-chat-with", "workspace-resume", "workspace-focus", "-"}
+		elseif w.state == "incomplete" then
+			table.insert(ids, "workspace-retry")
+		end
+		table.insert(ids, "workspace-info")
+		table.insert(ids, if git_workspace.expanded(key, false) then "workspace-hide-chats" else "workspace-show-chats")
+		table.insert(ids, "workspace-rename")
+		if type(w.session) == "table" then table.insert(ids, "workspace-close") end
+		table.insert(ids, "workspace-remove")
+		return ids
+	elseif row.kind == "git-workspace-chat" then
+		return {"workspace-resume"}
+	elseif row.kind == "git-workspace-new" then
+		return {"workspace-create"}
 	elseif row.kind == "project" then
-		if s.view == "mine" then return {"new-chat", "new-chat-with…", "-", "edit-project…", "remove-project…", "-", "panel-options"} end
+		if s.view == "mine" then return {"workspace-create", "-", "edit-project…", "remove-project…", "-", "panel-options"} end
 		local entries = {"new-chat", "new-chat-with…", "-", "save-as-project…"}
 		-- Chats without a working directory group under an empty root; there is no folder to ignore.
 		if (row.ref.root or "") ~= "" then table.insert(entries, "ignore-source-folder…") end
@@ -1033,6 +1276,19 @@ local function menu_ids(s: any, key: string): {string}
 	return out
 end
 local MENU_META: {[string]: any} = {
+	["workspace-create"] = {label = "New Workspace…", icon = "plus"},
+	["workspace-new-tab"] = {label = "New Tab", icon = "plus"},
+	["workspace-new-chat"] = {label = "New Chat", icon = "pen"},
+	["workspace-new-chat-with"] = {label = "New Chat with…", icon = "sparkle"},
+	["workspace-resume"] = {label = "Resume…", icon = "play"},
+	["workspace-focus"] = {label = "Focus Live Pane…", icon = "eye"},
+	["workspace-info"] = {label = "Repository Status…", icon = "branch"},
+	["workspace-show-chats"] = {label = "Show Chats", icon = "chev"},
+	["workspace-hide-chats"] = {label = "Hide Chats", icon = "chev"},
+	["workspace-rename"] = {label = "Rename Workspace…", icon = "tag", hint = {"f2"}},
+	["workspace-retry"] = {label = "Retry Workspace Creation", icon = "redo"},
+	["workspace-close"] = {label = "Close Tern Session…", icon = "x", tone = "error"},
+	["workspace-remove"] = {label = "Remove Workspace…", icon = "trash", tone = "error"},
 	["resume"] = {label = "Resume", icon = "play", hint = {"enter"}},
 	["preview"] = {label = "Preview", icon = "eye"},
 	["copy-resume-command"] = {label = "Copy resume command", icon = "copy", hint = {"ctrl", "y"}},
@@ -1066,21 +1322,31 @@ local MENU_META: {[string]: any} = {
 	["recent=folder"] = {label = "Recents: This folder", icon = "folder"},
 	["recent=all"] = {label = "Recents: All chats", icon = "layers"},
 }
+local function context_menu(s: any, key: string): {any}
+	local items = {}
+	for _, id in menu_entries(s, key) do
+		local meta = MENU_META[id]
+		table.insert(items, if meta then {id = id, label = meta.label, icon = meta.icon, keys = meta.hint, danger = meta.tone == "error"} else id)
+	end
+	return items
+end
 local function open_menu(s: any, key: string?)
 	key = key or s.sel
 	cancel_flow(s)
-	if not key or not s.rows[key] or (s.rows[key].kind ~= "session" and s.rows[key].kind ~= "project") then
+	local ids = if key then menu_entries(s, key) else {}
+	if #ids == 0 then
 		local ids = if s.mode == "search" then {"scope=workspace", "scope=repository", "scope=all", "-", "filter", "filter-project=all", "-", "sort=updated", "sort=relevance"} else {"new-chat", "new-chat-with…", "create", "-", "recent=folder", "recent=all", "-", "refresh"}
 		s.menu = {ids = ids, selected = ids[1], title = if s.mode == "search" then "Search options" else "Projects"}
 		return
 	end
-	local row = s.rows[key]
-	if not row or (row.kind ~= "session" and row.kind ~= "project") then return end
-	local ids = menu_entries(s, key)
 	s.sel = key
 	s.menu = {target = key, ids = ids, selected = ids[1]}
 end
 local function confirm_remove(s: any, p: any)
+	if not s.git_loaded or #(s.git_groups[tostring(p.id)] or {}) > 0 then
+		toast(s, "warning", "Project still has workspaces", "Remove its workspaces separately before removing the project.")
+		return
+	end
 	cancel_flow(s)
 	s.remove_id = tostring(p.id)
 	s.confirm = {kind = "remove", title = "Remove “" .. project_name(p) .. "”?", body = {
@@ -1194,7 +1460,10 @@ local function activate(s: any, key: string?)
 	end
 	s.sel = key
 	if row.kind == "session" then resume(s, row.ref)
-	elseif row.kind == "project" then s.expanded[key] = not s.expanded[key]; rebuild(s)
+	elseif row.kind == "project" then fold(s, key, not (if s.view == "mine" then git_workspace.expanded(key, true) else s.expanded[key]))
+	elseif row.kind == "git-workspace" then workspace_action(s, "workspace-switch", row.ref)
+	elseif row.kind == "git-workspace-new" then workspace_name(s, row.ref, true)
+	elseif row.kind == "git-workspace-chat" then workspace_resume(s, s.rows[row.parent].ref, row.ref.uid)
 	elseif row.kind == "more" then s.more[row.parent] = true; rebuild(s)
 	elseif row.kind == "fewer" then s.more[row.parent] = nil; rebuild(s)
 	elseif row.kind == "start" then new_chat(s, row.parent, false)
@@ -1263,7 +1532,14 @@ local function picker_action(s: any, act: string?)
 		return
 	end
 	local it = picker.selected_item(p)
-	if p.kind == "harness" then
+	if p.kind == "workspace-resume" then
+		if act == "choose" and it then workspace_resume(s, p.data, it.id) end
+	elseif p.kind == "workspace-focus" then
+		if act == "choose" and it then
+			cancel_flow(s)
+			workspace_window(s, "focus", p.data, {pane = it.id}, nil)
+		end
+	elseif p.kind == "harness" then
 		if (act == "choose" or act == "choose-default") and it and not it.disabled and p.state == "ready" then
 			if act == "choose-default" then
 				mutate(s, {op = "settings-update", default_harness = it.id}, function()
@@ -1337,12 +1613,37 @@ local function confirm_action(s: any, id: string)
 		return
 	end
 	if s.busy then return end
-	if id == "edit-launch-project" then
-		local pid = conf.data.project_id
-		for _, p in s.projects do if tostring(p.id) == pid then open_editor(s, p); return end end
-		request(s, {op = "snapshot", view = "mine", per = 0, recent = 0}, function(data)
-			for _, p in data.projects or {} do if tostring(p.id) == pid then open_editor(s, p); return end end
-		end, "edit-launch")
+	if id == "workspace-name-save" then
+		local name = string.match(conf.field.text, "^%s*(.-)%s*$") or ""
+		if name == "" then conf.error = "Enter a workspace name."; return end
+		local payload = table.clone(conf.data)
+		payload.name = name
+		mutate(s, payload, function(data)
+			if s.confirm == conf then s.confirm = nil end
+			local w = data.workspace
+			if payload.op == "git-workspace-create" then fold(s, "project:" .. tostring(w.project_id), true) end
+			toast(s, if w.state == "incomplete" then "warning" else "success",
+				if payload.op == "git-workspace-rename" then "Workspace renamed" elseif w.state == "incomplete" then "Workspace incomplete" else "Workspace created", w.error)
+		end)
+		return
+	elseif id == "workspace-resume-accept" then
+		if s.pending_plan then launch_route(s, s.pending_plan, true) end
+		return
+	elseif id == "workspace-close-accept" then
+		local w = conf.data
+		s.confirm = nil
+		if type(w.session) == "table" then
+			workspace_window(s, "close", w, {confirmation = w.session.id .. ":" .. w.session.name}, function()
+				toast(s, "success", "Tern session closed", "Workspace worktrees and chat history were kept.")
+			end)
+		end
+		return
+	elseif id == "workspace-remove-accept" then
+		local current, token = conf.data.workspace, conf.data.confirmation
+		s.confirm = nil
+		workspace_window(s, "remove", current, {confirmation = token}, function()
+			toast(s, "success", "Workspace removed", "The original folders and Git branches were kept.")
+		end)
 		return
 	end
 	if id == "launch-accept" then if s.pending_plan then launch_route(s, s.pending_plan) end; return end
@@ -1414,6 +1715,18 @@ local function row_action(s: any, act: string, key: string)
 	if not row then return end
 	s.menu = nil
 	if row.kind == "session" then chat_action(s, act, row.ref); return end
+	if row.kind == "git-workspace" then
+		if act == "workspace-show-chats" or act == "workspace-hide-chats" then fold(s, key, act == "workspace-show-chats")
+		elseif act == "workspace-new-chat-with" then workspace_action(s, "workspace-new-chat", row.ref, true)
+		else workspace_action(s, act, row.ref) end
+		return
+	elseif row.kind == "git-workspace-chat" then
+		if act == "workspace-resume" then workspace_resume(s, s.rows[row.parent].ref, row.ref.uid) end
+		return
+	elseif act == "workspace-create" and s.view == "mine" and (row.kind == "project" or row.kind == "git-workspace-new") then
+		workspace_name(s, row.ref, true)
+		return
+	end
 	if row.kind ~= "project" then return end
 	local p = row.ref
 	if act == "new-chat" or act == "new-chat-with…" then new_chat(s, key, act == "new-chat-with…")
@@ -1427,6 +1740,10 @@ local function git_target_cwd(s: any): string
 		local ws_path = workspaces.selected_path(s)
 		if type(ws_path) == "string" and ws_path ~= "" then return ws_path end
 	end
+	local selected = s.rows[s.sel or ""]
+	if selected and selected.kind == "git-workspace-chat" then selected = s.rows[selected.parent] end
+	local w = if selected and selected.kind == "git-workspace" then selected.ref else s.git_by_id[s.git_active or ""]
+	if w and type(w.primary_dir) == "string" then return w.primary_dir end
 	if type(s.ctx_cwd) == "string" and s.ctx_cwd ~= "" then return s.ctx_cwd end
 	local row = s.rows[s.sel or ""]
 	if row and row.parent then row = s.rows[row.parent] end
@@ -1499,6 +1816,7 @@ action = function(s: any, act: string, value: string?)
 		s.offset = math.max(0, s.offset + (if value == "next" then SEARCH_PAGE else -SEARCH_PAGE))
 		s.sel = nil; s.search_edge = if value == "next" then "first" else "last"; reload(s)
 	elseif act == "clear-query" then tf.set(s.query, ""); s.query_all = false; search_changed(s)
+	elseif act == "git-workspace-reload" then git_reload(s); workspace_active(s)
 	elseif act == "activate" then activate(s, fmt.unpct(value or ""))
 	elseif act == "actions" then open_menu(s, if value then fmt.unpct(value) else nil)
 	elseif act == "new-chat" or act == "new-chat-with…" then new_chat(s, if value then fmt.unpct(value) else nil, act == "new-chat-with…")
@@ -1524,6 +1842,7 @@ action = function(s: any, act: string, value: string?)
 		-- A preview follows the selection, so previewing a clicked row selects it.
 		if act == "preview" and s.rows[key] then s.sel = key end
 		local chat = find_chat(s, key)
+		if act == "rename…" and s.rows[key] and s.rows[key].kind == "git-workspace" then row_action(s, "workspace-rename", key); return end
 		if chat then chat_action(s, act, chat) end
 	elseif act == "edit-selected" then
 		local row = s.rows[s.sel or ""]
@@ -1633,8 +1952,11 @@ local function nav_view(s: any, narrow: boolean): any
 end
 local function launch_hint(s: any): string
 	local row = s.rows[s.sel or ""]
-	if row and row.parent then row = s.rows[row.parent] end
-	if row and row.kind == "project" then return "New chat in " .. project_name(row.ref) end
+	if row and row.kind == "git-workspace-chat" then row = s.rows[row.parent] end
+	local active = s.git_by_id[s.git_active or ""]
+	if row and row.kind == "git-workspace" then return "New chat in " .. row.ref.name end
+	if active then return "New chat in " .. active.name end
+	if row and row.kind == "project" then return if s.view == "mine" then "Open a workspace to start a chat" else "New chat in " .. project_name(row.ref) end
 	if row and row.kind == "session" and row.ref.cwd and row.ref.cwd ~= "" then return "New chat in " .. fmt.basename(row.ref.cwd) end
 	if s.ctx_cwd ~= "" then return "New chat in " .. fmt.path(s.ctx_cwd) end
 	return "New chat"
@@ -1752,10 +2074,11 @@ local function list_view(s: any): any
 				for _, id in menu_ids(s, key) do table.insert(menu, id) end
 				props.actions = {menu = menu}
 			elseif row.kind == "project" then
-				local open = s.expanded[key] == true
+				local open = if s.view == "mine" then git_workspace.expanded(key, true) else s.expanded[key] == true
 				props.icon = if s.view == "mine" then (r.icon or "folder") else (if open then "folder-open" else "folder")
 				props.label = project_name(r)
-				props.value = if (r.count or 0) > 0 then tostring(r.count) else nil
+				local count = if s.view == "mine" then #(s.git_groups[tostring(r.id)] or {}) else (r.count or 0)
+				props.value = if count > 0 then tostring(count) else nil
 				local collision = (names[string.lower(project_name(r))] or 0) > 1
 				if s.view == "mine" then
 					local folders = r.folders or {}
@@ -1766,7 +2089,22 @@ local function list_view(s: any): any
 				end
 				props.title = if s.view == "mine" then table.concat(r.folders or {}, "\n") else r.root
 				props.role = if open then "tern-projects.project-open" else "tern-projects.project"
-				props.actions = {click = "activate=" .. fmt.pct(key), dblclick = "ignore", menu = menu_ids(s, key)}
+				props.actions = {click = "activate=" .. fmt.pct(key), dblclick = "ignore", menu = if s.view == "mine" then context_menu(s, key) else menu_ids(s, key)}
+			elseif row.kind == "git-workspace" then
+				local active = s.git_active == r.id
+				props.icon = if active then "check" elseif r.state ~= "ready" then "warn" else "branch"
+				props.tone = if active then "accent" elseif r.state ~= "ready" then "warning" else nil
+				props.label = r.name
+				props.value = if active then "Active" elseif r.state == "incomplete" then "Incomplete" elseif r.state == "removing" then "Removal incomplete" else nil
+				props.title = r.error or r.primary_dir
+				props.role = "tern-projects.child"
+				props.actions = {click = "activate=" .. fmt.pct(key), dblclick = "ignore", menu = context_menu(s, key)}
+			elseif row.kind == "git-workspace-chat" or row.kind == "git-workspace-new" then
+				local chat = r.chat
+				props.icon = if row.kind == "git-workspace-new" then "plus" elseif chat then fmt.agent_icon(chat.agent or "") else "pen"
+				props.label = if row.kind == "git-workspace-new" then "New Workspace…" elseif chat then chat.title or r.uid else r.uid
+				props.role = "tern-projects.more"
+				props.actions = {click = if row.kind == "git-workspace-new" then "activate=" .. fmt.pct(key) else nil, menu = context_menu(s, key)}
 			elseif row.kind == "more" then
 				props.icon = "chev"; props.label = "Show " .. tostring(r.count) .. " more"; props.role = "tern-projects.more"
 				props.actions = {click = "activate=" .. fmt.pct(key)}
@@ -1914,7 +2252,20 @@ local function settings_view(s: any): any
 end
 local function dock_view(s: any): any?
 	local row = s.rows[s.sel or ""]
-	if not row or (row.kind ~= "session" and row.kind ~= "project") then return nil end
+	if not row then return nil end
+	if row.kind == "git-workspace" then
+		local w = row.ref
+		local target = "=" .. fmt.pct(s.sel)
+		return ui.col({ui.el("div", {key = "inspector", class = "tp-dock"}, {
+			ui.node("text", {text = w.name, lines = 1, role = "tern-projects.dock-title"}),
+			ui.node("text", {text = w.error or w.primary_dir, truncate = "start", title = w.error or w.primary_dir, role = "tern-projects.dock-path"}),
+			ui.el("div", {class = "tp-dock-a"}, {
+				c.button(if w.state == "incomplete" then "Retry" else "Repository status", (if w.state == "incomplete" then "workspace-retry" else "workspace-info") .. target, {size = "sm", icon = if w.state == "incomplete" then "redo" else "branch"}),
+				c.icon_button("more", "actions" .. target, "Workspace actions (⇧F10)", {size = "sm"}),
+			}),
+		})})
+	end
+	if row.kind ~= "session" and row.kind ~= "project" then return nil end
 	local r = row.ref
 	local kids: {any} = {}
 	local narrow = (s.cols or 44) < 48
@@ -1953,7 +2304,8 @@ local function dock_view(s: any): any?
 			table.insert(kids, ui.el("div", {class = "tp-dock-where"}, paths))
 		end
 		table.insert(kids, ui.el("div", {class = "tp-dock-a"}, {
-			c.button("New chat", "new-chat=" .. fmt.pct(s.sel), {variant = "primary", size = "sm", icon = "pen", title = "New chat in " .. project_name(r), disabled = s.launch_pending}),
+			if mine then c.button("New Workspace…", "workspace-create=" .. fmt.pct(s.sel), {variant = "primary", size = "sm", icon = "plus"})
+				else c.button("New chat", "new-chat=" .. fmt.pct(s.sel), {variant = "primary", size = "sm", icon = "pen", title = "New chat in " .. project_name(r), disabled = s.launch_pending}),
 			c.button(if mine then "Edit" else "Save as project…", "edit-selected", {size = "sm", icon = if mine then "sliders" else "folder-plus"}),
 			c.icon_button("more", "actions", "More actions (⇧F10)", {size = "sm"}),
 		}))
@@ -1968,7 +2320,11 @@ local function confirm_view(s: any): any
 	for i, b in conf.buttons do
 		table.insert(if b.inline then inline elseif b.id == "cancel" then cancel else actions, c.button(if busy then (if b.id == "cancel" then "Hide" else s.busy_label or "Working…") else b.label, "confirm=" .. b.id, {key = b.id, variant = if b.id == "cancel" then "ghost" else b.variant, size = if b.inline then "sm" else nil, focused = conf.focus == i, disabled = b.disabled or (busy and b.id ~= "cancel")}))
 	end
-	local body = if conf.field then rename_body(conf, inline) else table.clone(conf.body)
+	local body = if conf.kind == "rename" then rename_body(conf, inline) else table.clone(conf.body)
+	if conf.kind == "workspace-name" then
+		table.insert(body, 1, ui.node("input", {key = "name", text = conf.field.text, cursor = tf.utf16(conf.field), anchor = if conf.selected_all then 0 else nil,
+			placeholder = "Workspace name", aria = "Workspace name", role = "tern-projects.field"}))
+	end
 	if busy then table.insert(body, ui.el("div", {class = "tp-loading"}, {ui.node("spinner", {style = "ring"}), ui.el("span", {text = (s.busy_label or "Working…") .. " You can hide this dialog; the change will continue."})})) end
 	if conf.error then table.insert(body, c.banner("op-error", "error", "warn", conf.error)) end
 	return ui.node("overlay", {key = "confirm:" .. conf.kind, modal = true, size = "sm", head = conf.title, role = "tern-projects.dialog"}, {
@@ -2063,6 +2419,8 @@ local panel: BlockDef<any> = {
 			return stored_filter() or "folder"
 		end
 		local s: any = {cx = cx, mode = args and args[1] or "projects", ctx_cwd = carried_cwd or (args and args[2] or ""), view = "mine", recent_filter = initial_filter(), recent_scope = nil, recent_pending = nil, recent_error = nil, projects = {}, pinned = {}, recent = {}, expanded = {}, more = {}, settings = {icon_style = "color"}, query = tf.new(""), query_all = false, scope = "all", sort = "updated", results = {}, total = 0, offset = 0, page = 0, rows = {}, order = {}, gen = 0, tokens = {}, alive = true, busy = false, indexing = false, loaded = false, archived = {}, launch_pending = false, launch_slow = false, launch_wait_seq = 0}
+		s.git_groups, s.git_by_id, s.git_by_chat, s.git_chats, s.git_pending = {}, {}, {}, {}, {}
+		s.git_gen = 0
 		workspaces.init(s, live, function(state: any, cwd: string, choose: boolean?)
 			if state.launch_pending then return end
 			cancel_flow(state)
@@ -2107,9 +2465,8 @@ local panel: BlockDef<any> = {
 		-- `cx.cols` is a placeholder until the pane reports a resize; only trust reported widths.
 		local cols = s.cols or 44
 		local children: {any} = {nav_view(s, cols < 48)}
-		local building = cli.status()
-		if building then
-			table.insert(children, c.banner("building", "info", nil, building .. " This runs once after installing or updating and can take a few minutes.", nil, true))
+		if s.git_error and s.mode == "projects" and s.view == "mine" then
+			table.insert(children, c.banner("git-workspace-error", "error", "warn", fmt.error(s.git_error), {c.button("Reload", "git-workspace-reload", {size = "xs"})}))
 		end
 		if s.launch_pending then
 			table.insert(children, c.banner("launch-wait", "info", nil, wait_text(s, false), {c.button("Cancel", "cancel-launch", {size = "xs"})}, true))
@@ -2200,7 +2557,7 @@ local panel: BlockDef<any> = {
 			if name == "space" then action(s, "preview", nil); return true end
 			if name == "left" or name == "right" then
 				local row = s.rows[s.sel or ""]
-				if row and row.kind == "project" then s.expanded[s.sel] = name == "right"; rebuild(s)
+				if row and (row.kind == "project" or row.kind == "git-workspace") then fold(s, s.sel, name == "right")
 				elseif row and row.parent and name == "left" then s.sel = row.parent end
 				return true
 			end
@@ -2222,6 +2579,15 @@ local panel: BlockDef<any> = {
 	end,
 	event = function(s, ev, cx)
 		local id, name = ev.id or "", ev.ev
+		if name == "action" and ev.act == "git-workspace-result" then
+			git_workspace.result(s, ev.value)
+			return
+		elseif name == "action" and ev.act == "git-workspace-changed" then
+			workspace_active(s)
+			git_reload(s)
+			rebuild(s); cx:render()
+			return
+		end
 		if name == "action" and ev.act == "follow-pane" then
 			s.follow_pane = tonumber(ev.value)
 			return
@@ -2254,7 +2620,7 @@ local panel: BlockDef<any> = {
 				if name == "focus" then s.editor.focus = "name" end
 				if s.editor.focus ~= "name" then return end
 				field = s.editor.name
-			elseif s.confirm and s.confirm.field and id == RENAME_FIELD then field = s.confirm.field
+			elseif s.confirm and s.confirm.field and id == (if s.confirm.kind == "workspace-name" then WORKSPACE_NAME_FIELD else RENAME_FIELD) then field = s.confirm.field
 			elseif not s.editor and not s.picker and not s.confirm and not s.menu and s.mode == "search" and id == SEARCH_FIELD then field = s.query end
 			if not field then return end
 			if name == "focus" then cx:frame({{"focus", id}})

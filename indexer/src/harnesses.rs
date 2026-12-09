@@ -1,4 +1,4 @@
-//! Verified local CLI discovery and fresh-chat command planning.
+//! Verified local CLI discovery and interactive chat command planning.
 //!
 //! This module never starts an interactive chat. Help probes are bounded and a
 //! launch plan must still be accepted by the panel before the host opens a tab.
@@ -309,6 +309,89 @@ pub fn launch(db_path: &Path, home: &Path, harness: &str, folders: &[String]) ->
     let command = launch_command(&argv, home)?;
     Ok(json!({"cwd": cwd, "argv": argv, "command": command,
         "warnings": warnings, "manual_commands": manual_commands}))
+}
+
+/// Plan a resume from indexed arguments and already-mapped worktree roots.
+/// Never reuse the indexed command or its historical working directory.
+pub fn resume(
+    home: &Path,
+    harness: &str,
+    indexed_argv: &[String],
+    recorded_cwd: &str,
+    folders: &[String],
+) -> Result<Value> {
+    match harness {
+        "omp" => bail!(
+            "Cannot resume OMP in this workspace: OMP can switch to the session's recorded directory ({recorded_cwd}) and restore its old additional roots despite the launch flags. Start a new workspace chat instead."
+        ),
+        "claude" => bail!(
+            "Cannot resume Claude Code in this workspace: Claude Code can re-enter the worktree stored in the session, and its resume CLI cannot pin it to the selected worktree. Start a new workspace chat instead."
+        ),
+        "codex" => {}
+        _ => bail!(
+            "Cannot resume {} in this workspace: no verified CLI can pin a resumed session to the selected worktree. Start a new workspace chat instead.",
+            label(harness)
+        ),
+    }
+    let [program, action, session_id] = indexed_argv else {
+        bail!("Invalid indexed Codex resume arguments");
+    };
+    if program != "codex" || action != "resume" || session_id.starts_with('-') {
+        bail!("Invalid indexed Codex resume arguments");
+    }
+    safe_text(session_id, "Codex session ID")?;
+    let mut roots = Vec::new();
+    for folder in folders {
+        safe_text(folder, "Mapped worktree directory")?;
+        if !Path::new(folder).is_absolute() {
+            bail!("Mapped worktree directory must be absolute: {folder}");
+        }
+        let path = readable_directory(folder)
+            .with_context(|| format!("Mapped worktree directory is missing or unreadable: {folder}"))?;
+        let path = path_text(&path)?;
+        safe_text(path, "Mapped worktree directory")?;
+        if !roots.iter().any(|root| root == path) {
+            roots.push(path.to_owned());
+        }
+    }
+    let (cwd, extras) = roots.split_first().context("Workspace has no mapped primary worktree")?;
+    let executable = discover(home, harness)?.context("Codex CLI is not installed")?;
+    codex_resume(&executable, session_id, cwd, extras)
+}
+
+fn codex_resume(executable: &Executable, session_id: &str, cwd: &str, extras: &[String]) -> Result<Value> {
+    let help = executable.verify_subcommand(&["resume"])
+        .context("Cannot verify Codex's workspace resume options")?;
+    if !help.lines().any(|line| line.trim_start().starts_with("Usage: codex resume "))
+        || !help_has_flag(&help, "--cd")
+        || !help_has_flag(&help, "--no-daemon")
+    {
+        bail!("Update Codex: workspace resume requires codex resume --cd and --no-daemon");
+    }
+    if !extras.is_empty() && !help_has_flag(&help, "--add-dir") {
+        bail!("This Codex version cannot add the workspace's other worktrees on resume (--add-dir is unavailable)");
+    }
+    // `--cd` overrides the recorded cwd. A shared server can rejoin an open
+    // thread with its existing settings instead of applying launch overrides.
+    let mut argv = vec![
+        path_text(&executable.path)?.to_owned(),
+        "resume".to_owned(),
+        "--no-daemon".to_owned(),
+        "--cd".to_owned(),
+        cwd.to_owned(),
+    ];
+    for folder in extras {
+        argv.extend(["--add-dir".to_owned(), folder.clone()]);
+    }
+    argv.push(session_id.to_owned());
+    let warnings = if extras.is_empty() {
+        Vec::new()
+    } else {
+        vec!["Codex only makes the additional mapped worktrees writable if its effective permissions allow additional writable roots."]
+    };
+    let command = launch_command(&argv, &executable.home)?;
+    Ok(json!({"kind": "tab", "cwd": cwd, "argv": argv, "command": command,
+        "warnings": warnings, "manual_commands": []}))
 }
 
 fn label(id: &str) -> &str {
@@ -857,5 +940,93 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("missing-primary"));
+    }
+
+    #[test]
+    fn workspace_resume_refuses_harnesses_that_can_restore_source_scope() {
+        let data = tempfile::tempdir().unwrap();
+        for (harness, explanation) in [
+            ("omp", "restore its old additional roots"),
+            ("claude", "re-enter the worktree"),
+            ("pi", "no verified CLI"),
+            ("opencode", "no verified CLI"),
+            ("cursor", "no verified CLI"),
+        ] {
+            let error = resume(data.path(), harness, &[], "/source", &[]).unwrap_err();
+            assert!(error.to_string().contains(explanation), "{error}");
+        }
+    }
+
+    #[test]
+    fn omp_resume_cannot_prove_scope_even_if_primary_has_not_changed() {
+        let data = tempfile::tempdir().unwrap();
+        let root = path_text(data.path()).unwrap().to_owned();
+        let extra = data.path().join("mapped-extra");
+        fs::create_dir(&extra).unwrap();
+        let argv = [
+            "omp".to_owned(),
+            "--resume".to_owned(),
+            path_text(&data.path().join("indexed.jsonl")).unwrap().to_owned(),
+        ];
+        let error = resume(
+            data.path(), "omp", &argv, &root,
+            &[root.clone(), path_text(&extra).unwrap().to_owned()],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("restore its old additional roots"), "{error}");
+    }
+
+    #[test]
+    fn workspace_resume_rejects_picker_arguments_and_missing_mappings() {
+        let data = tempfile::tempdir().unwrap();
+        let mut argv = vec!["codex".to_owned(), "resume".to_owned(), "--last".to_owned()];
+        let error = resume(data.path(), "codex", &argv, "/source", &[]).unwrap_err();
+        assert!(error.to_string().contains("Invalid indexed Codex resume"));
+        argv[2] = "indexed-session".to_owned();
+        let roots = [
+            path_text(data.path()).unwrap().to_owned(),
+            path_text(&data.path().join("missing-worktree")).unwrap().to_owned(),
+        ];
+        let error = resume(data.path(), "codex", &argv, "/source", &roots).unwrap_err();
+        assert!(error.to_string().contains("missing-worktree"), "{error:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_resume_uses_resume_help_and_only_mapped_roots() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("codex");
+        let fixture = |resume_options: &str| {
+            fs::write(&path, format!("#!/bin/sh\nif [ \"$1 $2\" = 'resume --help' ]; then\ncat <<'END'\nUsage: codex resume [OPTIONS] [SESSION_ID]\n{resume_options}\nEND\nelse\nexit 1\nfi\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            Executable {
+                id: "codex".to_owned(),
+                path: path.clone(),
+                help: "Codex CLI\n  --cd <DIR>\n  --add-dir <DIR>\n  --no-daemon".to_owned(),
+                gated: false,
+                home: data.path().to_owned(),
+                fingerprint: Fingerprint::read(&path).unwrap(),
+            }
+        };
+        let worktree = "/mapped/it's primary";
+        let extras = ["/mapped/secondary".to_owned(), "/mapped/third".to_owned()];
+        let cli = fixture("  --cd <DIR>\n  --no-daemon\n  --add-dir <DIR>");
+        let plan = codex_resume(&cli, "indexed-session", worktree, &extras).unwrap();
+        assert_eq!(plan["cwd"], worktree);
+        assert_eq!(plan["argv"], json!([
+            path, "resume", "--no-daemon", "--cd", worktree,
+            "--add-dir", "/mapped/secondary", "--add-dir", "/mapped/third", "indexed-session"
+        ]));
+        assert!(plan["command"].as_str().unwrap().contains("'/mapped/it'\\''s primary'"));
+        assert!(plan["warnings"][0].as_str().unwrap().contains("permissions"));
+
+        let cli = fixture("  --cd <DIR>\n  --no-daemon");
+        let error = codex_resume(&cli, "indexed-session", worktree, &extras).unwrap_err();
+        assert!(error.to_string().contains("--add-dir"));
+        let cli = fixture("  --cd <DIR>\n  --add-dir <DIR>");
+        let error = codex_resume(&cli, "indexed-session", worktree, &[]).unwrap_err();
+        assert!(error.to_string().contains("--no-daemon"));
     }
 }
