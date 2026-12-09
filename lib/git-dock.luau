@@ -17,6 +17,8 @@ local by_panel: { [number]: DockEntry } = {}
 local by_git: { [number]: DockEntry } = {}
 local pending_panel: { [number]: number } = {}
 local opening_panel: { [number]: any } = {}
+local recovering_panel: { [number]: any } = {}
+local warned_panel: { [number]: boolean } = {}
 local last_cwd: { [number]: string } = {}
 local dismissed: { [number]: boolean } = {}
 local open_seq = 0
@@ -31,6 +33,13 @@ local function find_pane(cx: any, id: number?): any
 		if p.pane == id then return p end
 	end
 	return nil
+end
+
+local function warn_unverified(cx: any, panel: number, silent: boolean?)
+	if not silent or not warned_panel[panel] then
+		warned_panel[panel] = true
+		cx:toast("error", "Cannot verify earlier GitGraph open", "Inspect existing Git panes before retrying.")
+	end
 end
 
 local function current_window_key(cx: any): string
@@ -179,6 +188,8 @@ end
 function M.close_for_panel(cx: any, panel_id: number?): boolean
 	if panel_id == nil then return false end
 	opening_panel[panel_id] = nil
+	recovering_panel[panel_id] = nil
+	warned_panel[panel_id] = nil
 	if tern.kv and tern.kv.set then pcall(tern.kv.set, "git-dock-opening:v1:" .. current_window_key(cx) .. ":" .. tostring(panel_id), nil) end
 	pending_panel[panel_id] = nil
 	if not cx or not cx.session then return false end
@@ -326,22 +337,88 @@ local function open_below(cx: any, panel_pane: number, target_cwd: string?, fall
 
 		local marker_key = "git-dock-opening:v1:" .. current_window_key(cx2) .. ":" .. tostring(panel_pane)
 		local marker_ok, marker = pcall(tern.kv.get, marker_key)
-		if not opening and marker_ok and type(marker) == "table" and marker.tab == tab and marker.root == repo_root then
-			local candidate: number? = nil
-			for _, pane in cx2.session:panes() do
-				if pane.tab == tab and pane.kind == "git" and pane.path == repo_root
-					and not table.find(marker.preexisting or {}, pane.pane)
-					and is_directly_below(cx2, tab, panel_pane, pane.pane) then
-					if candidate then candidate = nil; break end
-					candidate = pane.pane
+		if not marker_ok or (marker ~= nil and type(marker) ~= "table") then
+			pending_panel[panel_pane] = nil
+			warn_unverified(cx2, panel_pane, opts.silent)
+			return
+		end
+		if not opening and type(marker) == "table" then
+			local previous = marker.preexisting
+			if marker.tab ~= tab or type(marker.root) ~= "string" or marker.root == "" or type(previous) ~= "table" then
+				pending_panel[panel_pane] = nil
+				warn_unverified(cx2, panel_pane, opts.silent)
+				return
+			end
+			for _, id in previous do
+				if type(id) ~= "number" then
+					pending_panel[panel_pane] = nil
+					warn_unverified(cx2, panel_pane, opts.silent)
+					return
 				end
 			end
+			local function candidates(win: any): (number?, boolean)
+				local candidate: number? = nil
+				local any_new = false
+				local ambiguous = false
+				for _, pane in win.session:panes() do
+					if not table.find(previous, pane.pane) then
+						if pane.kind == nil then
+							any_new = true
+						elseif pane.kind == "git" then
+							any_new = true
+							if pane.tab == tab and pane.path == marker.root and is_directly_below(win, tab, panel_pane, pane.pane) then
+								if candidate then ambiguous = true else candidate = pane.pane end
+							end
+						end
+					end
+				end
+				return if ambiguous then nil else candidate, any_new
+			end
+			local candidate, any_new = candidates(cx2)
 			pending_panel[panel_pane] = nil
 			if candidate then
-				set_pair({panel = panel_pane, git = candidate, tab = tab, root = repo_root})
+				warned_panel[panel_pane] = nil
+				set_pair({panel = panel_pane, git = candidate, tab = tab, root = marker.root})
 				save_kv(cx2)
 				pcall(tern.kv.set, marker_key, nil)
-				if opts.focus_git then pcall(function() cx2.layout:focus(candidate) end) end
+				if marker.root ~= repo_root then
+					open_below(cx2, panel_pane, target_cwd, fallback_pane, opts)
+				elseif opts.focus_git then pcall(function() cx2.layout:focus(candidate) end) end
+			elseif not any_new and not recovering_panel[panel_pane] then
+				local recovery = {opts = opts, target = target_cwd, fallback = fallback_pane}
+				recovering_panel[panel_pane] = recovery
+				tern.timer(250, function(win: any)
+					if recovering_panel[panel_pane] ~= recovery then return end
+					recovering_panel[panel_pane] = nil
+					if not win or pending_panel[panel_pane] or opening_panel[panel_pane] then return end
+					local current = find_pane(win, panel_pane)
+					local focused = find_pane(win, win.session:focused())
+					if not current or current.tab ~= tab or not focused or focused.tab ~= tab then return end
+					local ok, saved = pcall(tern.kv.get, marker_key)
+					if not ok or type(saved) ~= "table" or saved.tab ~= tab or saved.root ~= marker.root then return end
+					if type(saved.preexisting) ~= "table" or #saved.preexisting ~= #previous then return end
+					for i, id in previous do if saved.preexisting[i] ~= id then return end end
+					local appeared, new_git = candidates(win)
+					if appeared then
+						open_below(win, panel_pane, recovery.target, recovery.fallback, recovery.opts)
+					elseif not new_git then
+						local cleared = pcall(tern.kv.set, marker_key, nil)
+						if cleared then
+							warned_panel[panel_pane] = nil
+							open_below(win, panel_pane, recovery.target, recovery.fallback, recovery.opts)
+						else
+							warn_unverified(win, panel_pane, opts.silent)
+						end
+					else
+						warn_unverified(win, panel_pane, opts.silent)
+					end
+				end)
+			elseif not any_new then
+				local recovery = recovering_panel[panel_pane]
+				recovery.target, recovery.fallback = target_cwd, fallback_pane
+				if opts.focus_git then recovery.opts.focus_git, recovery.opts.silent = true, false end
+			elseif any_new then
+				warn_unverified(cx2, panel_pane, opts.silent)
 			end
 			return
 		end
@@ -533,6 +610,8 @@ function M.start(kind: string?)
 		if type(id) ~= "number" then return end
 		pending_panel[id] = nil
 		opening_panel[id] = nil
+		recovering_panel[id] = nil
+		warned_panel[id] = nil
 		if tern.kv and tern.kv.set then pcall(tern.kv.set, "git-dock-opening:v1:" .. current_window_key(cx) .. ":" .. tostring(id), nil) end
 		last_cwd[id] = nil
 		dismissed[id] = nil
