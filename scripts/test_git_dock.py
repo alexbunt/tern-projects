@@ -155,12 +155,17 @@ __SOURCE__
         set_layout = function(tab, l) layout_by_tab[tab] = l end,
         defer_open_callbacks = function()
             deferred_opens = {}
-            return function()
-                while #deferred_opens > 0 do table.remove(deferred_opens, 1)() end
-                deferred_opens = nil
+            return function(one)
+                if one then
+                    table.remove(deferred_opens, 1)()
+                else
+                    while #deferred_opens > 0 do table.remove(deferred_opens, 1)() end
+                end
+                if #deferred_opens == 0 then deferred_opens = nil end
             end
         end,
         git_open_raw = function(fn) cx.git.open = fn end,
+        git_repo_raw = function(fn) cx.git.repo = fn end,
     }
 end
 
@@ -355,6 +360,43 @@ local ag = a.mod.git_for(a.cx, 602)
 check(ag ~= nil and a.get_focus() == ag and #a.panes == 3, "manual command focuses the one pending dock pane")
 a.mod.toggle(a.cx, 602, "/repo/alpha", 601)
 check(a.find(ag) == nil and a.get_focus() == 602, "next manual command closes the dock and focuses Projects")
+
+-- Different-repo lookup and open callbacks may settle in either order.
+local function different_repo_overlap(name, settle_lookup_first)
+    local race = make_env(name)
+    table.insert(race.panes, {pane = 611, kind = "terminal", tab = 1, cwd = "/repo/alpha"})
+    table.insert(race.panes, {pane = 612, kind = "plugin", block = PANEL, tab = 1})
+    race.set_focus(611)
+    race.tick()
+    local settle_open = race.defer_open_callbacks()
+    local settle_repo
+    race.git_repo_raw(function(_, target)
+        return {next = function(_, callback)
+            local finish = function() callback({root = target, branch = "main"}, nil, race.cx) end
+            if target == "/repo/beta" then settle_repo = finish else finish() end
+        end}
+    end)
+    race.mod.follow(race.cx, 612, "/repo/alpha", 611)
+    race.mod.follow(race.cx, 612, "/repo/beta", 611)
+    local key = "git-dock-opening:v1:" .. name .. ":612"
+    if settle_lookup_first then
+        settle_repo()
+        check(shared_kv[key].root == "/repo/beta", "newer open owns marker before older callback")
+        settle_open(true)
+        check(shared_kv[key] ~= nil and shared_kv[key].root == "/repo/beta", "older callback preserves newer marker")
+        settle_open()
+    else
+        settle_open()
+        check(shared_kv[key] == nil, "completed older open clears its marker while newer lookup waits")
+        settle_repo()
+    end
+    local git = race.mod.git_for(race.cx, 612)
+    check(git ~= nil and race.find(git).path == "/repo/beta" and #race.panes == 3,
+        "overlapping different-repo opens finish with only the requested Git pane")
+    check(shared_kv[key] == nil, "completed newer open clears its marker")
+end
+different_repo_overlap("wLookupAfterOpen", false)
+different_repo_overlap("wLookupBeforeOpen", true)
 
 -- 13. Reload after native placement but before the callback wrote the pair to KV.
 local old = make_env("wDroppedCallback")

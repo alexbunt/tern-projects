@@ -438,13 +438,18 @@ local function open_below(cx: any, panel_pane: number, target_cwd: string?, fall
 		opening_panel[panel_pane] = opening
 		local previous = {}
 		for id in preexisting do table.insert(previous, id) end
-		local marked = pcall(tern.kv.set, marker_key, {tab = tab, root = repo_root, preexisting = previous})
+		local marked = pcall(tern.kv.set, marker_key, {tab = tab, root = repo_root, preexisting = previous, seq = seq})
 		if not marked then
 			opening_panel[panel_pane] = nil
 			pending_panel[panel_pane] = nil
 			warn_unverified(cx2, panel_pane, opts.silent)
 			return
 		end
+		local function clear_owned_marker()
+			local ok, saved = pcall(tern.kv.get, marker_key)
+			if ok and type(saved) == "table" and saved.seq == seq then pcall(tern.kv.set, marker_key, nil) end
+		end
+
 
 		cx2.layout:focus(panel_pane)
 		cx2.git:open(repo, { how = "below" }):next(function(git_pane: any, err2: any, cx3: any)
@@ -454,7 +459,7 @@ local function open_below(cx: any, panel_pane: number, target_cwd: string?, fall
 				if err2 == nil and type(git_pane) == "number" and not preexisting[git_pane] and git_pane ~= panel_pane and find_pane(cx3, git_pane) ~= nil then
 					pcall(function() cx3.layout:close(git_pane) end)
 				end
-				if pending_panel[panel_pane] == nil then pcall(tern.kv.set, marker_key, nil) end
+				clear_owned_marker()
 				if pending_panel[panel_pane] == nil and not opts.focus_git and target_focus ~= nil and target_focus ~= panel_pane and find_pane(cx3, target_focus) ~= nil then
 					if cx3.session:focused() == panel_pane then
 						pcall(function() cx3.layout:focus(target_focus) end)
@@ -465,7 +470,7 @@ local function open_below(cx: any, panel_pane: number, target_cwd: string?, fall
 			pending_panel[panel_pane] = nil
 
 			if err2 ~= nil or type(git_pane) ~= "number" then
-				pcall(tern.kv.set, marker_key, nil)
+				clear_owned_marker()
 				if not opts.silent then
 					cx3:toast("error", "Could not open GitGraph", if err2 ~= nil then tostring(err2) else "Tern did not open GitGraph.")
 				end
@@ -480,7 +485,7 @@ local function open_below(cx: any, panel_pane: number, target_cwd: string?, fall
 				return
 			end
 			if preexisting[git_pane] then
-				pcall(tern.kv.set, marker_key, nil)
+				clear_owned_marker()
 				-- Tern focused an already-open independent GitGraph; do not hijack or move it.
 				if not opts.focus_git and target_focus ~= nil then
 					restore_focus(cx3)
@@ -494,7 +499,7 @@ local function open_below(cx: any, panel_pane: number, target_cwd: string?, fall
 			end
 
 			set_pair({ panel = panel_pane, git = git_pane, tab = tab, root = repo_root })
-			if save_kv(cx3) then pcall(tern.kv.set, marker_key, nil) end
+			if save_kv(cx3) then clear_owned_marker() end
 
 			if opts.focus_git then
 				pcall(function() cx3.layout:focus(git_pane) end)
