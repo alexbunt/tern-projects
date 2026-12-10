@@ -41,7 +41,6 @@ tern = {
 local global_recent = {{uid = "all-1", title = "All one"}, {uid = "all-2", title = "All two"}}
 local scoped_recent = {{uid = "repo-1", title = "Repo one"}}
 local projects, snapshot_error = {}, nil
-local git_workspaces = {}
 local calls, pending = {}, {}
 local modules = {picker = {}, resume = {}, ["tern-executable"] = function() return "tern" end}
 modules.cli = {
@@ -60,24 +59,6 @@ local function answer(job)
     if p.op == "snapshot" then
         if snapshot_error then job.cb(nil, snapshot_error); return end
         job.cb({projects = projects, settings = {}, pinned = {}, recent = if p.recent_cwd then table.clone(scoped_recent) else table.clone(global_recent)}, nil)
-    elseif p.op == "git-workspace-list" then
-        job.cb({workspaces = git_workspaces}, nil)
-    elseif p.op == "git-workspace-create" then
-        local w = {id = p.id, project_id = p.project_id, name = p.name, state = "incomplete", error = "Second Git worktree failed", chats = {}}
-        table.insert(git_workspaces, w)
-        job.cb({workspace = w}, nil)
-    elseif p.op == "git-workspace-rename" or p.op == "git-workspace-retry" then
-        for _, w in git_workspaces do
-            if w.id == p.id then
-                if p.name then w.name = p.name else w.state = "ready"; w.error = nil end
-                job.cb({workspace = w}, nil); return
-            end
-        end
-        error("Unknown workspace")
-    elseif p.op == "git-workspace-launch-plan" then
-        job.cb({cwd = "/worktree/site", command = "codex --cd '/worktree/site'", warnings = {}}, nil)
-    elseif p.op == "git-workspace-resume-plan" then
-        job.cb({cwd = "/worktree/site", command = "codex resume chat-a", warnings = {"Reduced scope warning"}}, nil)
     elseif p.op == "chat-rename" then
         job.cb({ok = true, title = if p.title ~= "" then p.title else nil}, nil)
     else
@@ -331,116 +312,9 @@ check(copied[#copied] == "Pasted" and naming.confirm.field.text == "", "⌃X cut
 action(naming, "confirm", "rename-reset")
 flush()
 check(renames() == "name-1=New name,name-1=", "Use original name clears the name")
-
--- Workspace selection is navigation, not a harness launch or new tab.
-projects = {{id = "p1", name = "Site", folders = {"/source/site"}}}
-local w = {id = "ws-site-tree", project_id = "p1", name = "Website", state = "ready",
-    primary_dir = "/worktree/site", mapped_dirs = {"/worktree/site"}, chats = {"chat-a"}}
-git_workspaces = {w}
-local tree = start(nil); flush()
-local wk = "workspace:" .. w.id
-local function bridge_reply(s, route, status)
-    for i = #opened, 1, -1 do
-        local url = opened[i]
-        if string.find(url, "gitworkspace?action=" .. route .. "&", 1, true) then
-            status.nonce = string.match(url, "nonce=([^&]+)")
-            action(s, "git-workspace-result", status)
-            return url
-        end
-    end
-    error("Missing window action " .. route)
-end
-local function last_call(op)
-    for i = #calls, 1, -1 do if calls[i].op == op then return calls[i] end end
-end
-check(tree.rows[wk].parent == "project:p1" and tree.rows[wk .. ":chat-a"] == nil, "Git workspace is nested under its project; chats start folded")
-table.clear(opened)
-local before = #calls
-action(tree, "activate", wk)
-check(#opened == 1 and string.find(opened[1], "action=switch", 1, true) and #calls == before, "single click sends switch alone")
-bridge_reply(tree, "switch", {ok = true, workspace_id = w.id})
-bridge_reply(tree, "status", {ok = true, active = true, workspace_id = w.id})
-flush()
-action(tree, "workspace-show-chats", wk)
-local second = start(nil); flush()
-check(second.rows[wk .. ":chat-a"] ~= nil, "new sidebar inherits workspace expansion")
-action(tree, "workspace-hide-chats", wk)
-action(second, "git-workspace-changed", {})
-flush()
-check(second.rows[wk .. ":chat-a"] == nil, "existing sidebar adopts shared workspace collapse")
-action(tree, "workspace-create", "project:p1")
-panel.event(tree, {ev = "edit", id = "layer.confirm:workspace-name.body.name", from = 0, to = 0, cursor = 10, text = "Experiment"}, cx)
-action(tree, "confirm", "workspace-name-save")
-flush()
-local created = last_call("git-workspace-create")
-check(created and created.project_id == "p1" and created.name == "Experiment" and created.id:match("^[a-z0-9-]+$"), "Create supplies project association and stable ID")
-local created_key = "workspace:" .. created.id
-check(tree.rows[created_key].ref.state == "incomplete", "partial create stays visible in the tree")
-action(tree, "workspace-retry", created_key); flush()
-check(last_call("git-workspace-retry").id == created.id and tree.rows[created_key].ref.state == "ready", "retry reuses the incomplete workspace identity")
-action(tree, "workspace-rename", wk)
-modules.textfield.set(tree.confirm.field, "Renamed")
-action(tree, "confirm", "workspace-name-save"); flush()
-check(last_call("git-workspace-rename").id == w.id and tree.rows[wk].ref.primary_dir == "/worktree/site" and tree.rows[wk].ref.name == "Renamed", "rename sends only ID and label, preserving worktree identity")
-action(tree, "workspace-new-tab", wk)
-check(string.find(opened[#opened], "action=new-tab", 1, true), "new tab delegates to native window route")
-action(tree, "workspace-new-chat", wk)
-tree.settings.default_harness = "codex"
-bridge_reply(tree, "status", {ok = true, active = true, workspace_id = w.id})
-check(last_call("git-workspace-launch-plan").id == w.id and last_call("git-workspace-launch-plan").cwd == nil, "workspace launch planning cannot substitute source cwd")
-flush()
-local function launch_claim()
-    local token = string.match(opened[#opened], "/launch%?n=(.*)")
-    return token and kv["launch:" .. token]
-end
-local claim = launch_claim()
-check(claim and claim.git_workspace_id == w.id and claim.cwd == "/worktree/site", "window claim binds the launch to the workspace and mapped cwd")
-action(tree, "workspace-focus", wk)
-bridge_reply(tree, "status", {ok = true, active = true, workspace_id = w.id, panes = {{pane = 143, kind = "agent", title = "Live Codex", cwd = "/worktree/site"}}})
-action(tree, "choose")
-check(string.find(opened[#opened], "action=focus&", 1, true) and string.find(opened[#opened], "pane=143", 1, true), "focus targets the selected verified live pane")
-action(tree, "workspace-resume", wk); action(tree, "choose")
-bridge_reply(tree, "status", {ok = true, active = true, workspace_id = w.id, panes = {{pane = 143, kind = "agent"}}})
-check(not last_call("git-workspace-resume-plan"), "a live agent blocks starting a potential duplicate")
-action(tree, "workspace-resume", wk); action(tree, "choose")
-bridge_reply(tree, "status", {ok = true, active = true, workspace_id = w.id, panes = {}})
-flush()
-check(last_call("git-workspace-resume-plan").uid == "chat-a" and tree.confirm.kind == "workspace-resume", "resume selects associated chat and warns before launch")
-action(tree, "confirm", "workspace-resume-accept")
-claim = launch_claim()
-check(claim and claim.git_workspace_id == w.id and claim.resuming and claim.command == "codex resume chat-a", "resume uses the verified command unchanged")
-w.session = {id = "7", name = "owned-session"}
-action(tree, "workspace-close", wk)
-action(tree, "confirm", "workspace-close-accept")
-check(string.find(opened[#opened], "action=close&", 1, true) and string.find(opened[#opened], "confirmation=7%3Aowned-session", 1, true), "closing verifies exact session binding, independently of removal")
-w.session = nil
-
-local function has_text(nodes, phrase)
-    for _, n in nodes or {} do
-        local text = n.props and n.props.text
-        if type(text) == "string" and string.find(text, phrase, 1, true) then return true end
-        if has_text(n.children, phrase) then return true end
-    end
-    return false
-end
-local removal = {workspace = w, can_remove = true, repositories = {{
-    path = "/worktree/site", branch = "workspace/site", dirty = false, commits_since_base = 3, outgoing = 2, publication = "unknown", ignored = 3,
-}}}
-action(tree, "workspace-remove", wk)
-bridge_reply(tree, "remove-status", {ok = false, error = "A live pane uses this worktree", workspace_id = w.id, preview = removal})
-check(#tree.confirm.buttons == 1 and has_text(tree.confirm.body, "A live pane"), "live pane refusal prevents removal confirmation")
-action(tree, "confirm", "cancel")
-action(tree, "workspace-remove", wk)
-bridge_reply(tree, "remove-status", {ok = true, workspace_id = w.id, preview = removal, confirmation = "fresh value"})
-check(has_text(tree.confirm.body, "not verified") and has_text(tree.confirm.body, "3 ignored files"), "confirmation warns about publication and ignored file loss")
-check(has_text(tree.confirm.body, "3 commits since workspace base") and has_text(tree.confirm.body, "2 commits ahead of last fetched upstream"), "status distinguishes base commits from stale upstream comparison")
-action(tree, "confirm", "workspace-remove-accept")
-check(string.find(opened[#opened], "action=remove&", 1, true) and string.find(opened[#opened], "confirmation=fresh%20value", 1, true)
-    and not last_call("git-workspace-remove"), "removal submits the fresh window token to the revalidation route, not to CLI")
-
-print("Recents and Git workspace UI: " .. tostring(assertions) .. " assertions passed (no model or network)")
+print("Recents scope and chat changes: " .. tostring(assertions) .. " assertions passed (no model or network)")
 '''
-    names = ("textfield", "fmt", "input", "ui", "project-editor", "picker", "resume", "chat-launch", "workspaces", "git-workspace-panel", "panel")
+    names = ("textfield", "fmt", "input", "ui", "project-editor", "picker", "resume", "chat-launch", "workspaces", "panel")
     modules = []
     for name in names:
         path = root / ("blocks/panel.luau" if name == "panel" else f"lib/{name}.luau")

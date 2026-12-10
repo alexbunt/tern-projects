@@ -95,29 +95,6 @@ pub enum Request {
     Workspaces {
         request: crate::workspaces::Request,
     },
-    GitWorkspaceList,
-    GitWorkspaceGet { id: String },
-    GitWorkspaceCreate { id: String, name: String, project_id: String },
-    GitWorkspaceRetry { id: String },
-    GitWorkspaceRename { id: String, name: String },
-    GitWorkspaceClaimSession {
-        id: String,
-        owner: String,
-        expected: Option<crate::git_workspaces::Session>,
-    },
-    GitWorkspaceBindSession {
-        id: String,
-        owner: String,
-        session: Option<crate::git_workspaces::Session>,
-        expected: Option<crate::git_workspaces::Session>,
-    },
-    GitWorkspaceReleaseSession { id: String, owner: String },
-    GitWorkspaceBindChat { id: String, uid: String },
-    GitWorkspaceLaunchPlan { id: String, harness: String },
-    GitWorkspaceResumePlan { id: String, uid: String },
-    GitWorkspaceInspect { id: String },
-    GitWorkspaceRemovePreview { id: String, live_cwds: Option<Vec<String>> },
-    GitWorkspaceRemove { id: String, confirmation: String, live_cwds: Vec<String> },
 }
 
 // Option<Value> cannot distinguish an absent field from an explicit JSON null.
@@ -406,20 +383,18 @@ impl Library {
     }
     pub fn remove_project(&mut self, project_id: &str) -> Result<Value> {
         self.project(project_id)?;
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.conn.transaction()?;
         let project_id = id(project_id)?;
-        let has_workspace_registry: bool = tx.query_row(
+        let has_legacy_workspaces: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='git_workspaces')",
             [],
-            |r| r.get(0),
+            |row| row.get(0),
         )?;
-        if has_workspace_registry {
-            let has_workspaces: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM git_workspaces WHERE project_id=?)",
+        if has_legacy_workspaces {
+            tx.execute(
+                "UPDATE git_workspaces SET project_id=NULL WHERE project_id=?",
                 [project_id],
-                |r| r.get(0),
             )?;
-            anyhow::ensure!(!has_workspaces, "remove this project's Git workspaces first");
         }
         tx.execute(
             "UPDATE chat_state SET assignment='automatic',project_id=NULL WHERE project_id=?",

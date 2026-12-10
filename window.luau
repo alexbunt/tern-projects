@@ -12,8 +12,6 @@ require("./lib/workspace-agents").start()
 local follow = require("./lib/follow-cwd")
 local lone_panel = require("./lib/lone-panel")
 local git_dock = require("./lib/git-dock")
-local workspaces = require("./lib/git-workspace-window")
-workspaces.start()
 local KIND = "tern-projects.panel"
 local WIDTH = 56
 -- The window's width in cells, from the last side panel's reported width: it turns WIDTH into the share a new
@@ -274,11 +272,8 @@ local function ensure_sidebar(cx: SessionContext, requested_tab: number?)
 	-- Focus=false preserves shown focus, but a split in an inactive tab steals
 	-- that tab's saved focus. Install restored background tabs when first shown.
 	if tab == nil or (requested_tab and requested_tab ~= tab) or opening_tabs[tab] or tern.kv.get(hidden_key(tab)) == true then return end
-	local session = cx.sessions:current()
-	local workspace = session and type(session.name) == "string" and string.match(session.name, "^git%-workspace%-") ~= nil
 	for _, pane in cx.session:panes() do
 		if pane.tab == tab and pane.block == KIND then
-			if workspace and not git_dock.git_for(cx, pane.pane) then git_dock.set_dismissed(pane.pane, true) end
 			panel_tabs[pane.pane] = tab
 			return
 		end
@@ -287,15 +282,11 @@ local function ensure_sidebar(cx: SessionContext, requested_tab: number?)
 	local node = if layout then layout.root else nil
 	while node and node[1] do node = node[1] end
 	local target = if node and node.pane then find_pane(cx, node.pane) else nil
-	if target then open_panel(cx, target, "projects", {focus = false, open_git = false, git_dismissed = workspace}) end
+	if target then open_panel(cx, target, "projects", {focus = false, open_git = false}) end
 end
 
-local shown_tab: number? = nil
-tern.on("focus", function(ev: any, cx: SessionContext)
-	local activated = ev.tab ~= nil and ev.tab ~= shown_tab
-	shown_tab = ev.tab
+tern.on("focus", function(_ev: any, cx: SessionContext)
 	ensure_sidebar(cx, nil)
-	if activated then workspaces.activate(cx, ev.tab) end
 end)
 
 tern.on("tab_created", function(ev: any, _cx: SessionContext)
@@ -467,61 +458,49 @@ tern.route.link(function(link: any, cx: SessionContext)
 		cx:toast("error", "Invalid chat launch", "The working directory or command is missing or invalid.")
 		return { handled = true }
 	end
-	local workspace_id = pending.git_workspace_id
-	if workspace_id ~= nil and placement == "window" then return { handled = true } end
 	-- Consume before creating anything; a failed launch must not allow replay.
 	local consumed = pcall(tern.kv.set, key, nil)
 	if not consumed then
 		cx:toast("error", "Chat not started", "Cannot consume the chat launch authorization. Try again.")
 		return { handled = true }
 	end
-	local function launch(win: SessionContext)
-		if pending.resuming then cmd = resume.command(cmd, win.settings:get("agents")) end
-		if placement == "window" then
-			-- Use the host-resolved CLI in the desktop environment. The window may stay open indefinitely.
-			local executable = pending.executable
-			if type(executable) ~= "string" or executable == "" then return end
-			local ok, err = pcall(function()
-				tern.process.run({executable, "-e", cmd}, {cwd = cwd}, function(result, window)
-					if window and result.status ~= 0 then
-						window:toast("error", "Could not open chat window", if result.stderr ~= "" then result.stderr else "Tern exited with status " .. tostring(result.status))
-					end
-				end)
+	if pending.resuming then cmd = resume.command(cmd, cx.settings:get("agents")) end
+	if placement == "window" then
+		-- Use the host-resolved CLI in the desktop environment. The window may stay open indefinitely.
+		local executable = pending.executable
+		if type(executable) ~= "string" or executable == "" then return { handled = true } end
+		local ok, err = pcall(function()
+			tern.process.run({executable, "-e", cmd}, {cwd = cwd}, function(result, win)
+				if win and result.status ~= 0 then
+					win:toast("error", "Could not open chat window", if result.stderr ~= "" then result.stderr else "Tern exited with status " .. tostring(result.status))
+				end
 			end)
-			if not ok then win:toast("error", "Could not open chat window", tostring(err)) end
-			return
-		end
-		local ok, pane = pcall(function()
-			if placement == "right" or placement == "down" then
-				local sibling_git = git_dock.git_for(win, origin.pane)
-				local target = follow.followed(win, origin.pane)
-				if target == nil then
-					target = origin.pane
-					for _, sibling in win.session:panes() do
-						if sibling.tab == origin.tab and sibling.pane ~= origin.pane and sibling.block ~= KIND and sibling.pane ~= sibling_git then
-							target = sibling.pane
-							break
-						end
+		end)
+		if not ok then cx:toast("error", "Could not open chat window", tostring(err)) end
+		return { handled = true }
+	end
+	local ok, pane = pcall(function()
+		if placement == "right" or placement == "down" then
+			local sibling_git = git_dock.git_for(cx, origin.pane)
+			local target = follow.followed(cx, origin.pane)
+			if target == nil then
+				target = origin.pane
+				for _, sibling in cx.session:panes() do
+					if sibling.tab == origin.tab and sibling.pane ~= origin.pane and sibling.block ~= KIND and sibling.pane ~= sibling_git then
+						target = sibling.pane
+						break
 					end
 				end
-				return win.layout:split(target, placement, {cwd = cwd, command = cmd})
 			end
-			return win.layout:new_tab({cwd = cwd, command = cmd})
-		end)
-		if not ok or pane == nil then
-			local destination = if placement == "tab" then "tab" else "split"
-			win:toast("error", "Could not open chat " .. destination, if ok then "Tern did not create a " .. destination .. "." else tostring(pane))
-			return
+			return cx.layout:split(target, placement, {cwd = cwd, command = cmd})
 		end
-		pcall(function() win.layout:focus(pane) end)
+		return cx.layout:new_tab({cwd = cwd, command = cmd})
+	end)
+	if not ok or pane == nil then
+		local destination = if placement == "tab" then "tab" else "split"
+		cx:toast("error", "Could not open chat " .. destination, if ok then "Tern did not create a " .. destination .. "." else tostring(pane))
+		return { handled = true }
 	end
-	if workspace_id == nil then
-		launch(cx)
-	else
-		workspaces.authorize_chat(workspace_id, origin.pane, cwd, pending.resuming, function(win, allowed, reason)
-			if allowed then launch(win)
-			else win:toast("error", "Workspace chat not started", reason) end
-		end)
-	end
+	pcall(function() cx.layout:focus(pane) end)
 	return { handled = true }
 end)

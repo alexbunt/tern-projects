@@ -122,12 +122,7 @@ local cx = {pane = 1, render = function() renders += 1 end, frame = function() e
     if nonce then table.insert(pending, {native = true, nonce = fmt.unpct(nonce)}) end
 end}
 local function start(mode)
-    local before = #links
     local s = panel.init(cx, {mode, "/tmp/ws-test/header"})
-    for i = before + 1, #links do
-        local nonce = links[i]:match("^tern%-projects://gitworkspace%?action=status&nonce=([^&]+)$")
-        if nonce then panel.event(s, {ev = "action", act = "git-workspace-result", value = {nonce = nonce, ok = true, active = false}}, cx) end
-    end
     s.workspaces.visible = true
     workspaces.refresh(s)
     flush()
@@ -623,7 +618,7 @@ check(p.mode == "projects" and not p.editor, "Projects-origin cancellation remai
 print("Workspace frontend: " .. tostring(assertions) .. " assertions passed (no model or network)")
 '''
     modules = []
-    for name in ("textfield", "fmt", "input", "ui", "picker", "project-editor", "resume", "chat-launch", "workspaces", "git-workspace-panel", "panel"):
+    for name in ("textfield", "fmt", "input", "ui", "picker", "project-editor", "resume", "chat-launch", "workspaces", "panel"):
         path = root / ("blocks/panel.luau" if name == "panel" else f"lib/{name}.luau")
         modules.append(f'modules["{name}"] = (function()\n{path.read_text()}\nend)()')
     fixture = fixture.replace("__MODULES__", "\n".join(modules))

@@ -19,7 +19,6 @@ mod harnesses;
 mod delete;
 mod transcript;
 mod workspaces;
-mod git_workspaces;
 
 use adapters::Adapter;
 use anyhow::{Context, Result};
@@ -264,12 +263,6 @@ fn run_index(db_path: &Path, home: &Path) {
         }
     }
 
-    if let Err(e) = git_workspaces::associate_indexed_chats(db_path, &conn) {
-        if errors.len() < 20 {
-            errors.push(json!({"source": "git-workspaces", "error": format!("{e:#}")}));
-        }
-    }
-
     let ms = t0.elapsed().as_millis() as u64;
     println!(
         "{}",
@@ -352,20 +345,6 @@ fn run_library(db_path: &Path, home: &Path) -> Result<serde_json::Value> {
         Request::SourceIgnores => Ok(json!({"ignored_sources": library::Library::open(db_path)?.ignored_sources()?})),
         Request::Transcript { uid } => transcript::preview(db_path, home, &uid),
         Request::Workspaces { request } => workspaces::dispatch(db_path, home, request),
-        Request::GitWorkspaceList => git_workspaces::dispatch(db_path, home, git_workspaces::Operation::List),
-        Request::GitWorkspaceGet { id } => git_workspaces::dispatch(db_path, home, git_workspaces::Operation::Get(id)),
-        Request::GitWorkspaceCreate { id, name, project_id } => git_workspaces::dispatch(db_path, home, git_workspaces::Operation::Create { id, name, project_id }),
-        Request::GitWorkspaceRetry { id } => git_workspaces::dispatch(db_path, home, git_workspaces::Operation::Retry(id)),
-        Request::GitWorkspaceRename { id, name } => git_workspaces::dispatch(db_path, home, git_workspaces::Operation::Rename { id, name }),
-        Request::GitWorkspaceClaimSession { id, owner, expected } => git_workspaces::dispatch(db_path, home, git_workspaces::Operation::ClaimSession { id, owner, expected }),
-        Request::GitWorkspaceBindSession { id, owner, session, expected } => git_workspaces::dispatch(db_path, home, git_workspaces::Operation::BindSession { id, owner, session, expected }),
-        Request::GitWorkspaceReleaseSession { id, owner } => git_workspaces::dispatch(db_path, home, git_workspaces::Operation::ReleaseSession { id, owner }),
-        Request::GitWorkspaceBindChat { id, uid } => git_workspaces::dispatch(db_path, home, git_workspaces::Operation::BindChat { id, uid }),
-        Request::GitWorkspaceLaunchPlan { id, harness } => git_workspaces::dispatch(db_path, home, git_workspaces::Operation::LaunchPlan { id, harness }),
-        Request::GitWorkspaceResumePlan { id, uid } => git_workspaces::dispatch(db_path, home, git_workspaces::Operation::ResumePlan { id, uid }),
-        Request::GitWorkspaceInspect { id } => git_workspaces::dispatch(db_path, home, git_workspaces::Operation::Inspect(id)),
-        Request::GitWorkspaceRemovePreview { id, live_cwds } => git_workspaces::dispatch(db_path, home, git_workspaces::Operation::RemovePreview { id, live_cwds }),
-        Request::GitWorkspaceRemove { id, confirmation, live_cwds } => git_workspaces::dispatch(db_path, home, git_workspaces::Operation::Remove { id, confirmation, live_cwds }),
     }
 }
 

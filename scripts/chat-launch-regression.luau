@@ -28,7 +28,6 @@ local function fixture()
 			if path == "../lib/tern-executable" or path == "./tern-executable" then return function() return "tern" end end
 			if path == "./lib/lone-panel" then return {start = function() end} end
 			if path == "./lib/git-dock" then return {start = function() end, git_for = function() return nil end} end
-			if path == "./lib/git-workspace-window" then return {start = function() end} end
 			if path == "./lib/fmt" or path == "../lib/fmt" then return {pct = function(v) return v end, unpct = function(v) return v end} end
 			-- The real shell tracking is exercised separately in test_follow_cwd.py.
 			if path == "./lib/follow-cwd" then return {start = function() end, track = function() end, followed = function() return f.followed end} end
@@ -57,7 +56,7 @@ local function fixture()
 	}
 	local panel = load("blocks/panel")
 	load("window")
-	f.state = {cx = cx, alive = true, workspaces = {available = false}, git_by_chat = {}, git_loaded = true, git_context_known = true}
+	f.state = {cx = cx, alive = true, workspaces = {available = false}}
 	f.follow = function(pane)
 		f.followed = pane
 		panel.event(f.state, {ev = "action", act = "follow-pane", value = tostring(pane)}, cx)

@@ -110,6 +110,45 @@ fn uids(value: &Value) -> Vec<&str> {
 }
 
 #[test]
+fn removing_project_preserves_legacy_git_workspace_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let folder = home.join("project");
+    let worktree = home.join("worktree");
+    let db = temp.path().join("cache/index.sqlite");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join("keep"), "untouched").unwrap();
+    let id = create(&db, &home, "Project", json!([folder]));
+    let conn = rusqlite::Connection::open(db.parent().unwrap().join("library.sqlite")).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE git_workspaces(id TEXT PRIMARY KEY, project_id INTEGER REFERENCES projects(id) ON DELETE RESTRICT, record TEXT NOT NULL);
+         CREATE TABLE git_workspace_sessions(workspace_id TEXT PRIMARY KEY REFERENCES git_workspaces(id), session_id TEXT NOT NULL, name TEXT NOT NULL);",
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO git_workspaces VALUES('workspace', ?, ?)",
+        rusqlite::params![id.parse::<i64>().unwrap(), "{\"name\":\"kept\"}"],
+    ).unwrap();
+    conn.execute("INSERT INTO git_workspace_sessions VALUES('workspace','session','name')", []).unwrap();
+
+    library(&db, &home, json!({"op":"project-remove","id":id}));
+    let saved: (Option<i64>, String) = conn.query_row(
+        "SELECT project_id,record FROM git_workspaces WHERE id='workspace'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(saved, (None, "{\"name\":\"kept\"}".to_owned()));
+    let session: String = conn.query_row(
+        "SELECT session_id FROM git_workspace_sessions WHERE workspace_id='workspace'",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(session, "session");
+    assert_eq!(std::fs::read_to_string(worktree.join("keep")).unwrap(), "untouched");
+}
+
+#[test]
 fn membership_overrides_pins_archive_and_rebuild_are_consistent() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");

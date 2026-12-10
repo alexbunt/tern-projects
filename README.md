@@ -18,7 +18,7 @@ Install a package containing the plugin and its matching indexer. For a source c
 
 *(Or open **Projects** from the Tern command palette).*
 
-Projects opens a sidebar in each tab without taking focus. Closing it leaves the other panes running; reopen it with the shortcut. Use **Projects: Git** to show or hide GitGraph.
+Projects opens a sidebar in each tab without taking focus. Closing it leaves the other panes running; reopen it with the shortcut. Use **Projects: Git** to show or hide the docked GitGraph. It follows the sidebar's folder without closing Git panes you opened separately.
 
 Packages include the indexer; the Tern daemon does not build it. Building a source checkout requires Rust/Cargo and a C toolchain.
 
@@ -52,21 +52,11 @@ For chats already hidden by a folder change made before this fix, find them in *
 
 ![tern-projects details, menus, and search results](docs/screenshots/showcase-details.png)
 
-## Git workspaces
-
-Create a workspace from a project in the Projects tree. Git creates one branch and worktree per repository, based on the source folders' committed HEADs. Existing changes and ignored files are not copied. Folders inside the same repository map into the same worktree. Install dependencies and configure local environments in each workspace yourself.
-
-Click a workspace to switch to its Tern session. New Chat, Resume and Focus Live Pane are separate actions. Workspace chats use mapped folders only. Codex resume can restore mapped roots; OMP, Claude Code, Pi, OpenCode and Cursor resume are refused when their full workspace scope cannot be verified. A workspace's name is a label: renaming it does not rename its branches or paths.
-
-Tern's native New Tab chooser and Agent choice require **New Tabs** to use the current folder and a workspace-root pane to be available. Otherwise Projects refuses the action rather than opening in the wrong directory.
-
-Switching sessions keeps programs running. Closing a Tern window and reopening it with `tern reopen` retains its panes and programs; browser pages reload. A daemon stop is different: it stops programs. A cold restart may restore panes, but not the original processes.
-
-Close a workspace's Tern session separately from **Remove Workspace**. Removal checks for live panes, dirty worktrees and uncertain identities, then removes worktrees without force. Close other Tern windows and clients first so native file and browser panes can be checked. The preview warns about ignored files, which can be lost. Branches are retained; publication is not inferred from remote-tracking refs. Multiple repositories have no atomic merge or removal.
-
 ## Disposable OVNFS checkouts (optional)
 
 Install [OVNFS](https://github.com/stencil-hq/ovnfs) to add a **Workspaces** tab for disposable checkouts, grouped by your Projects folders. The tab is hidden when OVNFS is not installed; after installing it, press **Refresh** (`Ctrl+R`) without reopening the panel. Discovery checks `PATH`, `~/.local/bin`, and Windows `%LOCALAPPDATA%\Programs\ovnfs`.
+
+Existing Git worktrees, branches, Tern sessions, and saved workspace details are kept. Removing a project detaches any former Git workspace records from it.
 
 Create or fork workspaces, inspect source changes and unreturned commits, preview applying changes, save commits as a new branch, and remove checkouts. Unassigned workspaces offer **Add as project**. Git subfolder projects explicitly capture the whole repository. **New chat** uses your default harness or the same harness picker as Projects, starting in the checkout.
 
