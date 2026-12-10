@@ -341,29 +341,43 @@ tern.command({
 	run = function(cx) toggle(cx, "settings") end,
 })
 
+local function open_git(cx: SessionContext, retried: boolean?)
+	local f = cx.session:focused()
+	local fi = find_pane(cx, f)
+	local tab = fi ~= nil and fi.tab or nil
+	if tab == nil then return end
+	local panel: number? = nil
+	for _, p in cx.session:panes() do
+		if p.block == KIND and p.tab == tab then
+			panel = p.pane
+			break
+		end
+	end
+	if panel == nil and tern.kv.get(hidden_key(tab)) ~= true then
+		if retried then
+			cx:toast("info", "Projects sidebar is still opening", "Try Projects: Git again when it appears.")
+		else
+			ensure_sidebar(cx, tab)
+			tern.timer(0, function(win: SessionContext)
+				local focused = if win then find_pane(win, win.session:focused()) else nil
+				if focused and focused.tab == tab then open_git(win, true) end
+			end)
+		end
+		return
+	end
+	if panel ~= nil and f == panel then
+		cx.session:event(panel, { ev = "action", id = "main", act = "open-git" })
+		return
+	end
+	local cwd = if fi ~= nil and type(fi.cwd) == "string" then fi.cwd else ""
+	git_dock.toggle(cx, panel, cwd, if panel ~= nil then follow.followed(cx, panel) else f)
+end
+
 tern.command({
 	id = "git",
 	title = "Projects: Git",
 	icon = "branch",
-	run = function(cx)
-		local f = cx.session:focused()
-		local fi = find_pane(cx, f)
-		local tab = fi ~= nil and fi.tab or nil
-		if tab == nil then return end
-		local panel: number? = nil
-		for _, p in cx.session:panes() do
-			if p.block == KIND and p.tab == tab then
-				panel = p.pane
-				break
-			end
-		end
-		if panel ~= nil and f == panel then
-			cx.session:event(panel, { ev = "action", id = "main", act = "open-git" })
-			return
-		end
-		local cwd = if fi ~= nil and type(fi.cwd) == "string" then fi.cwd else ""
-		git_dock.toggle(cx, panel, cwd, if panel ~= nil then follow.followed(cx, panel) else f)
-	end,
+	run = function(cx) open_git(cx, false) end,
 })
 
 -- Clean up tracking state when a pane closes.

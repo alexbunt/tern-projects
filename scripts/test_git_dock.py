@@ -361,18 +361,12 @@ local old = make_env("wDroppedCallback")
 table.insert(old.panes, { pane = 701, kind = "terminal", tab = 1, cwd = "/repo/alpha" })
 table.insert(old.panes, { pane = 702, kind = "plugin", block = PANEL, tab = 1 })
 table.insert(old.panes, { pane = 703, kind = "git", tab = 1, path = "/repo/alpha" })
+table.insert(old.panes, { pane = 704, kind = "git", tab = 1, path = "/repo/alpha" })
 local restored_layout = { tab = 1, root = { split = "right",
     [1] = { split = "down", [1] = { pane = 702 }, [2] = { pane = 704 } },
     [2] = { split = "down", [1] = { pane = 701 }, [2] = { pane = 703 } },
 } }
-old.set_focus(701)
-old.defer_open_callbacks()
-old.set_open_behavior(function(repo)
-    table.insert(old.panes, { pane = 704, kind = "git", tab = 1, path = repo.root })
-    old.set_layout(1, restored_layout)
-    return 704, nil
-end)
-old.mod.follow(old.cx, 702, "/repo/alpha", 701)
+shared_kv["git-dock-opening:v1:wDroppedCallback:702"] = {tab = 1, root = "/repo/alpha", preexisting = {701, 702, 703}}
 
 local restored = make_env("wDroppedCallback")
 for _, pane in old.panes do table.insert(restored.panes, pane) end
@@ -401,28 +395,14 @@ for _, pane in failed.panes do table.insert(empty.panes, pane) end
 empty.set_focus(801)
 empty.tick()
 empty.mod.follow(empty.cx, 802, "/repo/alpha", 801)
-check(#empty.panes == 3, "stale marker waits for a fresh pane census before retrying")
 empty.tick()
-local recovered = empty.mod.git_for(empty.cx, 802)
-check(recovered ~= nil and #empty.panes == 4 and empty.find(803) ~= nil and empty.get_focus() == 801, "empty stale marker retries without stealing focus or closing independent panes")
-check(shared_kv["git-dock-opening:v1:wEmptyOpen:802"] == nil, "successful recovery clears the marker")
+empty.mod.toggle(empty.cx, 802, "/repo/alpha", 801)
+check(#empty.panes == 3 and empty.mod.git_for(empty.cx, 802) == nil and #empty.opened == 0,
+    "an unresolved open never retries, even on explicit request")
+check(shared_kv["git-dock-opening:v1:wEmptyOpen:802"] ~= nil and #empty.toasts >= 1,
+    "unresolved marker is retained and reported")
 
--- A manual request during reconciliation keeps its latest repository and focus intent.
-local queued = make_env("wQueuedOpen")
-table.insert(queued.panes, {pane = 804, kind = "terminal", tab = 1, cwd = "/repo/alpha"})
-table.insert(queued.panes, {pane = 805, kind = "plugin", block = PANEL, tab = 1})
-queued.set_focus(804)
-queued.tick()
-shared_kv["git-dock-opening:v1:wQueuedOpen:805"] = {tab = 1, root = "/repo/alpha", preexisting = {804, 805}}
-queued.mod.follow(queued.cx, 805, "/repo/alpha", 804)
-queued.mod.toggle(queued.cx, 805, "/repo/beta", 804)
-check(#queued.panes == 2, "manual request does not race a scheduled recovery")
-queued.tick()
-local requested = queued.mod.git_for(queued.cx, 805)
-check(requested ~= nil and queued.find(requested).path == "/repo/beta" and queued.get_focus() == requested and #queued.panes == 3,
-    "recovery opens the latest requested repository and honors explicit focus")
-
--- A pane appearing during reconciliation is adopted rather than opened again.
+-- A pane appearing later is adopted on the next follow event.
 local late = make_env("wLateOpen")
 table.insert(late.panes, {pane = 811, kind = "terminal", tab = 1, cwd = "/repo/alpha"})
 table.insert(late.panes, {pane = 812, kind = "plugin", block = PANEL, tab = 1})
@@ -432,7 +412,7 @@ shared_kv["git-dock-opening:v1:wLateOpen:812"] = {tab = 1, root = "/repo/alpha",
 late.mod.follow(late.cx, 812, "/repo/alpha", 811)
 table.insert(late.panes, {pane = 813, kind = "git", tab = 1, path = "/repo/alpha"})
 late.set_layout(1, {tab = 1, root = {split = "down", [1] = {pane = 812}, [2] = {pane = 813}}})
-late.tick()
+late.mod.follow(late.cx, 812, "/repo/alpha", 811)
 check(late.mod.git_for(late.cx, 812) == 813 and #late.panes == 3 and late.get_focus() == 811, "late Git pane is adopted without a duplicate")
 
 -- A new independent Git pane makes ownership uncertain; do not close or duplicate it.
@@ -444,7 +424,7 @@ uncertain.tick()
 shared_kv["git-dock-opening:v1:wUncertainOpen:822"] = {tab = 1, root = "/repo/alpha", preexisting = {821, 822}}
 uncertain.mod.follow(uncertain.cx, 822, "/repo/alpha", 821)
 table.insert(uncertain.panes, {pane = 823, kind = "git", tab = 2, path = "/repo/alpha"})
-uncertain.tick()
+uncertain.mod.follow(uncertain.cx, 822, "/repo/alpha", 821)
 check(uncertain.find(823) ~= nil and uncertain.mod.git_for(uncertain.cx, 822) == nil and #uncertain.panes == 3,
     "ambiguous new Git pane blocks retry and is never closed")
 check(#uncertain.toasts == 1, "ambiguous recovery reports an actionable error")
@@ -460,11 +440,11 @@ unknown.tick()
 shared_kv["git-dock-opening:v1:wUnknownOpen:826"] = {tab = 1, root = "/repo/alpha", preexisting = {825, 826}}
 unknown.mod.follow(unknown.cx, 826, "/repo/alpha", 825)
 table.insert(unknown.panes, {pane = 827, tab = 1})
-unknown.tick()
+unknown.mod.follow(unknown.cx, 826, "/repo/alpha", 825)
 check(#unknown.panes == 3 and unknown.mod.git_for(unknown.cx, 826) == nil and #unknown.toasts == 1,
     "unknown new pane blocks recovery rather than risking a duplicate")
 
--- Closing the sidebar invalidates its scheduled recovery.
+-- Closing the sidebar drops its unresolved marker.
 local cancelled = make_env("wCancelledOpen")
 table.insert(cancelled.panes, {pane = 831, kind = "terminal", tab = 1, cwd = "/repo/alpha"})
 table.insert(cancelled.panes, {pane = 832, kind = "plugin", block = PANEL, tab = 1})
@@ -505,6 +485,67 @@ end
 unreadable.mod.toggle(unreadable.cx, 852, "/repo/alpha", 851)
 tern.kv.get = previous_get
 check(#unreadable.panes == 2 and #unreadable.toasts == 1, "unreadable opening marker blocks duplicate and reports the failure")
+
+-- A lost association must not create another pane or claim an independent one.
+local orphan = make_env("wOrphan")
+table.insert(orphan.panes, {pane = 861, kind = "terminal", tab = 1, cwd = "/repo/alpha"})
+table.insert(orphan.panes, {pane = 862, kind = "plugin", block = PANEL, tab = 1})
+table.insert(orphan.panes, {pane = 863, kind = "git", tab = 1, path = "/repo/alpha"})
+orphan.set_focus(861)
+orphan.tick()
+orphan.mod.follow(orphan.cx, 862, "/repo/alpha", 861)
+check(#orphan.opened == 0 and orphan.get_focus() == 861 and orphan.mod.git_for(orphan.cx, 862) == nil,
+    "an unowned same-repo Git pane prevents automatic duplication without focus or ownership changes")
+orphan.mod.toggle(orphan.cx, 862, "/repo/alpha", 861)
+check(#orphan.opened == 0 and orphan.get_focus() == 863 and orphan.find(863) ~= nil,
+    "manual Git action focuses the unique existing pane without claiming it")
+table.insert(orphan.panes, {pane = 864, kind = "git", tab = 1, path = "/repo/alpha"})
+orphan.set_focus(861)
+orphan.mod.toggle(orphan.cx, 862, "/repo/alpha", 861)
+check(#orphan.opened == 0 and orphan.get_focus() == 861 and orphan.find(863) ~= nil and orphan.find(864) ~= nil,
+    "multiple unowned same-repo panes are left untouched")
+check(#orphan.toasts == 1, "multiple existing panes are reported on manual request")
+orphan.mod.follow(orphan.cx, 862, "/repo/beta", 861)
+check(#orphan.opened == 1 and orphan.mod.git_for(orphan.cx, 862) ~= nil,
+    "a known different repository does not block opening its Git pane")
+
+local no_path = make_env("wUnknownGitPath")
+table.insert(no_path.panes, {pane = 871, kind = "terminal", tab = 1, cwd = "/repo/alpha"})
+table.insert(no_path.panes, {pane = 872, kind = "plugin", block = PANEL, tab = 1})
+table.insert(no_path.panes, {pane = 873, kind = "git", tab = 1})
+no_path.set_focus(871)
+no_path.tick()
+no_path.mod.follow(no_path.cx, 872, "/repo/alpha", 871)
+check(#no_path.opened == 0 and no_path.find(873) ~= nil, "Git pane with unknown repository blocks automatic opening")
+no_path.cx.layout:close(873)
+table.insert(no_path.panes, {pane = 874, tab = 1})
+no_path.mod.follow(no_path.cx, 872, "/repo/alpha", 871)
+check(#no_path.opened == 0, "an unidentified pane also blocks automatic opening")
+
+local marked_existing = make_env("wMarkedExisting")
+table.insert(marked_existing.panes, {pane = 875, kind = "terminal", tab = 1, cwd = "/repo/alpha"})
+table.insert(marked_existing.panes, {pane = 876, kind = "plugin", block = PANEL, tab = 1})
+table.insert(marked_existing.panes, {pane = 877, kind = "git", tab = 1, path = "/repo/alpha"})
+marked_existing.set_focus(875)
+marked_existing.tick()
+shared_kv["git-dock-opening:v1:wMarkedExisting:876"] = {tab = 1, root = "/repo/alpha", preexisting = {875, 876, 877}}
+marked_existing.mod.follow(marked_existing.cx, 876, "/repo/alpha", 875)
+marked_existing.tick()
+check(#marked_existing.opened == 0 and marked_existing.find(877) ~= nil, "an unresolved marker never duplicates an existing same-repo pane")
+
+local no_marker_write = make_env("wFailedMarkerWrite")
+table.insert(no_marker_write.panes, {pane = 881, kind = "terminal", tab = 1, cwd = "/repo/alpha"})
+table.insert(no_marker_write.panes, {pane = 882, kind = "plugin", block = PANEL, tab = 1})
+no_marker_write.set_focus(881)
+no_marker_write.tick()
+local previous_set = tern.kv.set
+tern.kv.set = function(key, value)
+    if key == "git-dock-opening:v1:wFailedMarkerWrite:882" and value ~= nil then error("unavailable") end
+    return previous_set(key, value)
+end
+no_marker_write.mod.toggle(no_marker_write.cx, 882, "/repo/alpha", 881)
+tern.kv.set = previous_set
+check(#no_marker_write.opened == 0 and #no_marker_write.toasts == 1, "failed marker write blocks native Git open")
 
 print("Git dock: " .. tostring(assertions) .. " assertions passed (no window)")
 '''.replace("__SOURCE__", source)

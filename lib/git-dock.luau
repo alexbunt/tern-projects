@@ -17,7 +17,6 @@ local by_panel: { [number]: DockEntry } = {}
 local by_git: { [number]: DockEntry } = {}
 local pending_panel: { [number]: number } = {}
 local opening_panel: { [number]: any } = {}
-local recovering_panel: { [number]: any } = {}
 local warned_panel: { [number]: boolean } = {}
 local last_cwd: { [number]: string } = {}
 local dismissed: { [number]: boolean } = {}
@@ -68,7 +67,7 @@ local function remove_pair(entry: DockEntry?)
 end
 
 local function save_kv(cx: any)
-	if not tern.kv or not tern.kv.set then return end
+	if not tern.kv or not tern.kv.set then return false end
 	local wk = current_window_key(cx)
 	local ok, all = pcall(tern.kv.get, KV_KEY)
 	local map: { [string]: any } = if ok and type(all) == "table" and all[1] == nil then all else {}
@@ -83,7 +82,7 @@ local function save_kv(cx: any)
 	end
 	local any = false
 	for _ in map do any = true; break end
-	pcall(tern.kv.set, KV_KEY, if any then map else nil)
+	return pcall(tern.kv.set, KV_KEY, if any then map else nil)
 end
 
 local function load_kv(cx: any)
@@ -188,9 +187,7 @@ end
 function M.close_for_panel(cx: any, panel_id: number?): boolean
 	if panel_id == nil then return false end
 	opening_panel[panel_id] = nil
-	recovering_panel[panel_id] = nil
 	warned_panel[panel_id] = nil
-	if tern.kv and tern.kv.set then pcall(tern.kv.set, "git-dock-opening:v1:" .. current_window_key(cx) .. ":" .. tostring(panel_id), nil) end
 	pending_panel[panel_id] = nil
 	if not cx or not cx.session then return false end
 	prune(cx)
@@ -247,6 +244,29 @@ type OpenOpts = {
 	preserve_focus: boolean?,
 	return_focus: number?,
 }
+local function use_existing_git(cx: any, tab: number, root: string, opts: OpenOpts): boolean
+	local found: number? = nil
+	local ambiguous = false
+	for _, pane in cx.session:panes() do
+		if pane.tab == tab and pane.kind == nil then
+			ambiguous = true
+		elseif pane.tab == tab and pane.kind == "git" then
+			if type(pane.path) ~= "string" or pane.path == "" or root == "" then
+				ambiguous = true
+			elseif pane.path == root then
+				if found then ambiguous = true else found = pane.pane end
+			end
+		end
+	end
+	if not found and not ambiguous then return false end
+	if opts.focus_git and found and not ambiguous then
+		pcall(function() cx.layout:focus(found) end)
+	elseif not opts.silent and ambiguous then
+		cx:toast("info", "Existing Git panes need attention", "Use an existing pane or close extras before opening GitGraph.")
+	end
+	return true
+end
+
 
 local function open_below(cx: any, panel_pane: number, target_cwd: string?, fallback_pane: number?, opts: OpenOpts)
 	if not cx or not cx.session then return end
@@ -379,50 +399,20 @@ local function open_below(cx: any, panel_pane: number, target_cwd: string?, fall
 			if candidate then
 				warned_panel[panel_pane] = nil
 				set_pair({panel = panel_pane, git = candidate, tab = tab, root = marker.root})
-				save_kv(cx2)
-				pcall(tern.kv.set, marker_key, nil)
+				if save_kv(cx2) then pcall(tern.kv.set, marker_key, nil) end
 				if marker.root ~= repo_root then
 					open_below(cx2, panel_pane, target_cwd, fallback_pane, opts)
 				elseif opts.focus_git then pcall(function() cx2.layout:focus(candidate) end) end
-			elseif not any_new and not recovering_panel[panel_pane] then
-				local recovery = {opts = opts, target = target_cwd, fallback = fallback_pane}
-				recovering_panel[panel_pane] = recovery
-				tern.timer(250, function(win: any)
-					if recovering_panel[panel_pane] ~= recovery then return end
-					recovering_panel[panel_pane] = nil
-					if not win or pending_panel[panel_pane] or opening_panel[panel_pane] then return end
-					local current = find_pane(win, panel_pane)
-					local focused = find_pane(win, win.session:focused())
-					if not current or current.tab ~= tab or not focused or focused.tab ~= tab then return end
-					local ok, saved = pcall(tern.kv.get, marker_key)
-					if not ok or type(saved) ~= "table" or saved.tab ~= tab or saved.root ~= marker.root then return end
-					if type(saved.preexisting) ~= "table" or #saved.preexisting ~= #previous then return end
-					for i, id in previous do if saved.preexisting[i] ~= id then return end end
-					local appeared, new_git = candidates(win)
-					if appeared then
-						open_below(win, panel_pane, recovery.target, recovery.fallback, recovery.opts)
-					elseif not new_git then
-						local cleared = pcall(tern.kv.set, marker_key, nil)
-						if cleared then
-							warned_panel[panel_pane] = nil
-							open_below(win, panel_pane, recovery.target, recovery.fallback, recovery.opts)
-						else
-							warn_unverified(win, panel_pane, opts.silent)
-						end
-					else
-						warn_unverified(win, panel_pane, opts.silent)
-					end
-				end)
-			elseif not any_new then
-				local recovery = recovering_panel[panel_pane]
-				recovery.target, recovery.fallback = target_cwd, fallback_pane
-				if opts.focus_git then recovery.opts.focus_git, recovery.opts.silent = true, false end
-			elseif any_new then
+			else
+				if not any_new and use_existing_git(cx2, tab, repo_root, opts) then return end
 				warn_unverified(cx2, panel_pane, opts.silent)
 			end
 			return
 		end
-
+		if use_existing_git(cx2, tab, repo_root, opts) then
+			pending_panel[panel_pane] = nil
+			return
+		end
 
 		-- Capture focus right before focusing panel_pane so follow/unpark restores where the user actually is.
 		local target_focus: number? = opts.return_focus
@@ -448,17 +438,23 @@ local function open_below(cx: any, panel_pane: number, target_cwd: string?, fall
 		opening_panel[panel_pane] = opening
 		local previous = {}
 		for id in preexisting do table.insert(previous, id) end
-		pcall(tern.kv.set, marker_key, {tab = tab, root = repo_root, preexisting = previous})
+		local marked = pcall(tern.kv.set, marker_key, {tab = tab, root = repo_root, preexisting = previous})
+		if not marked then
+			opening_panel[panel_pane] = nil
+			pending_panel[panel_pane] = nil
+			warn_unverified(cx2, panel_pane, opts.silent)
+			return
+		end
 
 		cx2.layout:focus(panel_pane)
 		cx2.git:open(repo, { how = "below" }):next(function(git_pane: any, err2: any, cx3: any)
 			if opening_panel[panel_pane] == opening then opening_panel[panel_pane] = nil end
-			if pending_panel[panel_pane] == seq then pcall(tern.kv.set, marker_key, nil) end
 			if pending_panel[panel_pane] ~= seq then
 				-- Superseded or cancelled while git:open was in flight: close any newly spawned pane.
 				if err2 == nil and type(git_pane) == "number" and not preexisting[git_pane] and git_pane ~= panel_pane and find_pane(cx3, git_pane) ~= nil then
 					pcall(function() cx3.layout:close(git_pane) end)
 				end
+				if pending_panel[panel_pane] == nil then pcall(tern.kv.set, marker_key, nil) end
 				if pending_panel[panel_pane] == nil and not opts.focus_git and target_focus ~= nil and target_focus ~= panel_pane and find_pane(cx3, target_focus) ~= nil then
 					if cx3.session:focused() == panel_pane then
 						pcall(function() cx3.layout:focus(target_focus) end)
@@ -469,6 +465,7 @@ local function open_below(cx: any, panel_pane: number, target_cwd: string?, fall
 			pending_panel[panel_pane] = nil
 
 			if err2 ~= nil or type(git_pane) ~= "number" then
+				pcall(tern.kv.set, marker_key, nil)
 				if not opts.silent then
 					cx3:toast("error", "Could not open GitGraph", if err2 ~= nil then tostring(err2) else "Tern did not open GitGraph.")
 				end
@@ -483,6 +480,7 @@ local function open_below(cx: any, panel_pane: number, target_cwd: string?, fall
 				return
 			end
 			if preexisting[git_pane] then
+				pcall(tern.kv.set, marker_key, nil)
 				-- Tern focused an already-open independent GitGraph; do not hijack or move it.
 				if not opts.focus_git and target_focus ~= nil then
 					restore_focus(cx3)
@@ -496,7 +494,7 @@ local function open_below(cx: any, panel_pane: number, target_cwd: string?, fall
 			end
 
 			set_pair({ panel = panel_pane, git = git_pane, tab = tab, root = repo_root })
-			save_kv(cx3)
+			if save_kv(cx3) then pcall(tern.kv.set, marker_key, nil) end
 
 			if opts.focus_git then
 				pcall(function() cx3.layout:focus(git_pane) end)
@@ -610,7 +608,6 @@ function M.start(kind: string?)
 		if type(id) ~= "number" then return end
 		pending_panel[id] = nil
 		opening_panel[id] = nil
-		recovering_panel[id] = nil
 		warned_panel[id] = nil
 		if tern.kv and tern.kv.set then pcall(tern.kv.set, "git-dock-opening:v1:" .. current_window_key(cx) .. ":" .. tostring(id), nil) end
 		last_cwd[id] = nil
